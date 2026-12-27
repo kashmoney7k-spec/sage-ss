@@ -14,7 +14,7 @@ param(
     [string]$ReportPath = ''
 )
 
-$script:Version = '1.1.0'
+$script:Version = '1.2.0'
 $script:SelfUrl = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'
 $script:UserAgent = "SageSS/$($script:Version) (Minecraft screenshare analyzer)"
 
@@ -206,7 +206,9 @@ $script:CheatClients = @(
     'Chainlibs', 'dev.krypton', 'skid.krypton', 'org.chainlibs',
     'Virel', 'Dqrkis', 'Lvstrng', 'Catlean',
     'WalksyCrystalOptimizer', 'XenClient', 'FluxClient', 'PyroClient',
-    'DoomsdayClient', 'PrestigeClient'
+    'DoomsdayClient', 'PrestigeClient',
+    'Prestige', 'Prestige Launcher', 'PrestigeLauncher', 'Prestige-Injector',
+    'prestigeclient.vip', 'prestigeclient.injector'
 )
 
 # Cheat module names. Short names (under 6 characters) are matched only as whole
@@ -249,7 +251,8 @@ $script:CheatClientFolders = @(
     'future', 'rusherhack', 'lambda', 'kami', 'pyro', 'seppuku', 'inertia',
     'konas', 'sugoi', 'huzuni', 'flux', 'sigma', 'astolfo', 'novoline',
     'tenacity', 'gamesense', 'vape', 'entropy', 'raven', 'skillclient',
-    'wolfram', 'xen', 'pandora', 'hellion', 'gambleclient', 'chainlibs'
+    'wolfram', 'xen', 'pandora', 'hellion', 'gambleclient', 'chainlibs',
+    'prestige', 'prestige-client', 'prestigelauncher', 'vip.prestigeclient.injector'
 )
 $script:BotFolders = @('baritone')
 
@@ -299,7 +302,7 @@ $script:SourceSites = @{
     'onedrive.live.com' = 'OneDrive'; 'sharepoint.com' = 'OneDrive'
     'telegram.org' = 'Telegram'; 'telegram.me' = 'Telegram'; 't.me' = 'Telegram'
     'youtube.com' = 'YouTube'; 'youtu.be' = 'YouTube'; 'reddit.com' = 'Reddit'
-    'archive.org' = 'Internet Archive'
+    'archive.org' = 'Internet Archive'; 'prestigeclient.vip' = 'Prestige Client'
 }
 
 $script:AllKeys = @($script:CheatClients + $script:CheatModules | Select-Object -Unique)
@@ -968,6 +971,38 @@ function Invoke-UserFolderCheck {
             }
         } else {
             Out-Line ("  [ok] {0}: no cheat-related file names" -f $name) -Color 'DarkGray'
+        }
+        # Program files can be renamed. The file details inside an exe / dll still show the client name.
+        $progs = @(Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(exe|msi|dll)$' -and -not (Test-NameHits $_.Name) } | Sort-Object LastWriteTime -Descending | Select-Object -First 80)
+        foreach ($e in $progs) {
+            $vi = @()
+            try {
+                $v = $e.VersionInfo
+                foreach ($s in @($v.FileDescription, $v.ProductName, $v.CompanyName, $v.OriginalFilename, $v.InternalName)) {
+                    if ($s -and (Test-NameHits ([string]$s))) { $vi += [string]$s }
+                }
+            } catch { }
+            if ($vi.Count -gt 0) {
+                $viTxt = Join-Cap @($vi | Select-Object -Unique) 110
+                Out-Finding Bad 'User folders' ("Cheat program found in {0}: {1}" -f $name, $e.Name) ("File details: " + $viTxt + "`n" + $e.FullName)
+            }
+        }
+    }
+    # Cheat client data folders (they keep the client name, e.g. Local\Prestige or vip.prestigeclient.injector)
+    $dataRoots = @(
+        @{ Name = 'LocalAppData'; Path = $env:LOCALAPPDATA },
+        @{ Name = 'AppData'; Path = $env:APPDATA },
+        @{ Name = 'Temp'; Path = $env:TEMP }
+    )
+    foreach ($dr in $dataRoots) {
+        $dp = [string]$dr.Path
+        if (-not $dp -or -not (Test-Path -LiteralPath $dp)) { continue }
+        $dirs = @(Get-ChildItem -LiteralPath $dp -Directory -Force -ErrorAction SilentlyContinue | Where-Object { Test-NameHits $_.Name })
+        foreach ($h in ($dirs | Select-Object -First 10)) {
+            $kids = @(Get-ChildItem -LiteralPath $h.FullName -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(exe|jar|dll|bin)$' } | Select-Object -First 6 | ForEach-Object { $_.Name })
+            $d = $h.FullName
+            if ($kids.Count -gt 0) { $d = $d + "`nFiles: " + (Join-Cap $kids 100) }
+            Out-Finding Bad 'User folders' ("Cheat client folder found in {0}: {1}" -f $dr.Name, $h.Name) $d
         }
     }
     $temp = $env:TEMP

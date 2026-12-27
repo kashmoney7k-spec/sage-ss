@@ -16,6 +16,7 @@ It is read-only. It does not change, delete or upload anything.
 - Recycle Bin: recovers original file names and delete times from `$I` files
 - PowerShell history: flags delete / clear / download / cheat commands
 - Recent files, Desktop, Downloads, Documents, Temp
+- Cheat launcher programs (exe / msi / dll) in Desktop / Downloads / Documents: checks the file details inside the program too, so a renamed launcher is still found; cheat client data folders in AppData and Temp
 - Running processes and Java: `-javaagent`, `-agentpath`, `-noverify`, `--gameDir`, `--version`
 
 **Minecraft**
@@ -24,7 +25,7 @@ It is read-only. It does not change, delete or upload anything.
 - Cheat client folders, cheat config names, cheat keywords in `latest.log` / `debug.log`
 - `versions`: cheat client versions, non-standard `mainClass`, version jars compared with the official Mojang client hash (real vanilla jars are skipped)
 - Mods: SHA-1 lookup on Modrinth and Megabase, SHA-512 forgery check, deep scan of each unknown jar:
-  - cheat client names and 150+ cheat module names (case and fullwidth Unicode proof, e.g. `ＡｕｔｏＴｏｔｅｍ`)
+  - cheat client names (including Prestige / Prestige Launcher) and 150+ cheat module names (case and fullwidth Unicode proof, e.g. `ＡｕｔｏＴｏｔｅｍ`)
   - injection signs: `Runtime.exec`, `ProcessBuilder`, HTTP download, HTTP POST exfil, Discord webhooks, JVM attach API, Base64 + `defineClass`, native libs, Windows command strings
   - obfuscation stats: numeric / unicode / fullwidth / kana / single-letter / gibberish names, `a/b/c` packages, known cheat obfuscators
   - fake mod identity, nested jars, download source (Zone.Identifier)
