@@ -18,7 +18,9 @@ It is read-only. It does not change, delete or upload anything.
 - Cheat findings are printed in bold white on a red background, so they stand out in the console
 - Recent files, Desktop, Downloads, Documents, Temp
 - Cheat launcher programs (exe / msi / dll) in Desktop / Downloads / Documents: checks the file details inside the program too, so a renamed launcher is still found; cheat client data folders in AppData and Temp
+- Installed programs list, exe paths of running programs, loose jar/exe files in the Minecraft folder, top-level folders on all drives
 - Running processes and Java: `-javaagent`, `-agentpath`, `-noverify`, `--gameDir`, `--version`
+- Injected clients in the running game: DLL modules loaded into the Java process, and all class names loaded inside the game (jcmd), so a client that is injected with no mod jar is still found
 
 **Minecraft**
 - Finds every install: official, Prism, MultiMC, Modrinth App (all profiles), CurseForge (all instances), profile gameDirs, running game

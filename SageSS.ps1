@@ -14,7 +14,7 @@ param(
     [string]$ReportPath = ''
 )
 
-$script:Version = '1.3.0'
+$script:Version = '1.4.0'
 $script:SelfUrl = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'
 $script:UserAgent = "SageSS/$($script:Version) (Minecraft screenshare analyzer)"
 
@@ -665,6 +665,36 @@ function Invoke-RegistryChecks {
     if ($appInit) { Out-Finding Warn 'Registry' 'AppInit_DLLs is not empty' $appInit }
 }
 
+function Invoke-InstalledAppsCheck {
+    Out-Section 'Installed programs'
+    $keys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    $items = @()
+    foreach ($k in $keys) {
+        try { $items += @(Get-ItemProperty -Path $k -ErrorAction SilentlyContinue) } catch { }
+    }
+    $items = @($items | Where-Object { $_.DisplayName })
+    $hits = 0
+    foreach ($it in $items) {
+        $vals = @()
+        foreach ($p in @('DisplayName', 'Publisher', 'InstallLocation', 'DisplayVersion')) {
+            $v = $it.$p
+            if ($v) { $vals += [string]$v }
+        }
+        $blob = ($vals -join ' | ')
+        if (Test-NameHits $blob) {
+            $hits++
+            if ($hits -le 11) {
+                Out-Finding Bad 'Programs' ("Installed program matches a cheat name: {0}" -f [string]$it.DisplayName) ("Details: " + (Truncate-Text $blob 130) + "`n" + [string]$it.InstallLocation)
+            }
+        }
+    }
+    if ($hits -eq 0) { Out-Line ("  [ok] {0} installed program(s): none match a cheat name" -f $items.Count) -Color 'Green' }
+}
+
 function Invoke-StartupChecks {
     Out-Section 'Startup items and scheduled tasks'
     $susp = '(?i)\\temp\\|\\downloads\\|powershell|pwsh|wscript|cscript|mshta|cmd\.exe\s*/c|regsvr32|\.vbs\b|\.hta\b|\.scr\b'
@@ -1015,6 +1045,16 @@ function Invoke-UserFolderCheck {
             Out-Finding Bad 'User folders' ("Cheat client folder found in {0}: {1}" -f $dr.Name, $h.Name) $d
         }
     }
+    # Top-level folders on all drives (for example D:\Prestige)
+    try {
+        foreach ($drv in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+            $rp = $drv.Root
+            if (-not $rp -or -not (Test-Path -LiteralPath $rp)) { continue }
+            foreach ($d in @(Get-ChildItem -LiteralPath $rp -Directory -Force -ErrorAction SilentlyContinue | Where-Object { Test-NameHits $_.Name } | Select-Object -First 10)) {
+                Out-Finding Warn 'Drives' ("Folder name matches a cheat keyword: {0}" -f $d.FullName) $d.FullName
+            }
+        }
+    } catch { }
     $temp = $env:TEMP
     if ($temp -and (Test-Path -LiteralPath $temp)) {
         $cut = (Get-Date).AddDays(-14)
@@ -1057,11 +1097,16 @@ function Invoke-ProcessChecks {
     $hitCount = 0
     foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
         $pn = $p.ProcessName
-        if ($pn -match $procRx -or (Test-NameHits $pn)) {
-            $path = ''
-            try { $path = $p.Path } catch { }
+        $path = ''
+        try { $path = $p.Path } catch { }
+        $pathHit = ($path -and (Test-NameHits $path))
+        if ($pn -match $procRx -or (Test-NameHits $pn) -or $pathHit) {
             $hitCount++
-            Out-Finding Warn 'Processes' ("Program running: {0}.exe  (PID {1})" -f $pn, $p.Id) ('Path: ' + $path)
+            if ($pathHit -and -not ($pn -match $procRx) -and -not (Test-NameHits $pn)) {
+                Out-Finding Warn 'Processes' ("Program running from a cheat-named folder: {0}.exe  (PID {1})" -f $pn, $p.Id) ('Path: ' + $path)
+            } else {
+                Out-Finding Warn 'Processes' ("Program running: {0}.exe  (PID {1})" -f $pn, $p.Id) ('Path: ' + $path)
+            }
         }
     }
     if ($hitCount -eq 0) { Out-Line '  [ok] No process with a known cheat, macro or injector name is running' -Color 'Green' }
@@ -1110,7 +1155,95 @@ function Invoke-ProcessChecks {
             }
         }
         if (-not $found) { Out-Line '    [ok] No suspicious JVM flags' -Color 'DarkGray' }
+
+        # DLL modules loaded into the game process. Injectors often load a DLL or a Java agent into the game.
+        try {
+            $gp = Get-Process -Id $j.Pid -ErrorAction Stop
+            $mods = @($gp.Modules)
+            $modHits = @()
+            foreach ($m in $mods) {
+                $mp = ''
+                try { $mp = [string]$m.FileName } catch { }
+                if ($mp -and (Test-NameHits ([IO.Path]::GetFileName($mp)) -or Test-NameHits $mp)) { $modHits += $mp }
+            }
+            if ($modHits.Count -gt 0) {
+                Out-Finding Bad 'Java' ("Cheat DLL loaded into the game process: {0}" -f $modHits.Count) (Join-Cap @($modHits | Select-Object -Unique | Select-Object -First 6) 140)
+            } else {
+                Out-Line ("    [ok] Loaded DLL modules: {0}, none with cheat names" -f $mods.Count) -Color 'DarkGray'
+            }
+        } catch { Out-Line '    [ i] Could not list loaded modules of the game process' -Color 'DarkGray' }
+
+        # Loaded class names inside the running Java process (works for injected clients too, e.g. Prestige).
+        $jcmd = Find-JcmdPath -JavaExe $j.Executable
+        if ($jcmd) {
+            $lr = Get-LoadedCheatClasses -ProcId $j.Pid -Jcmd $jcmd
+            if ($lr.Ok) {
+                if (@($lr.Classes).Count -gt 0) {
+                    Out-Finding Bad 'Java' ("Cheat class names loaded inside the running game: {0}" -f @($lr.Classes).Count) (Join-Cap @($lr.Classes | Select-Object -First 12) 150)
+                } else {
+                    Out-Line '    [ok] No cheat class names in the loaded classes of the game' -Color 'DarkGray'
+                }
+            } else {
+                Out-Line '    [ i] Could not read the loaded classes of the game process (jcmd failed)' -Color 'DarkGray'
+            }
+        } else {
+            Out-Line '    [ i] jcmd not found - loaded class check skipped' -Color 'DarkGray'
+        }
     }
+}
+
+function Find-JcmdPath {
+    param([string]$JavaExe)
+    if ($JavaExe) {
+        try {
+            $bin = Split-Path -Parent $JavaExe
+            foreach ($c in @((Join-Path $bin 'jcmd.exe'), (Join-Path (Split-Path -Parent $bin) 'bin\jcmd.exe'), (Join-Path $bin 'runtime\bin\jcmd.exe'))) {
+                if (Test-Path -LiteralPath $c) { return $c }
+            }
+        } catch { }
+    }
+    $bases = @("$env:ProgramFiles\Java", "$env:ProgramFiles\Eclipse Adoptium", "$env:ProgramFiles\Microsoft", "$env:ProgramFiles\Zulu", "$env:ProgramFiles\Amazon Corretto", "$env:ProgramFiles\BellSoft", 'C:\Program Files\Java', 'C:\Program Files\Eclipse Adoptium')
+    foreach ($base in ($bases | Select-Object -Unique)) {
+        if (-not $base -or -not (Test-Path -LiteralPath $base)) { continue }
+        try {
+            $hit = @(Get-ChildItem -LiteralPath $base -Recurse -Depth 4 -Filter 'jcmd.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($hit.Count -gt 0) { return $hit[0].FullName }
+        } catch { }
+    }
+    return $null
+}
+
+function Get-LoadedCheatClasses {
+    param([int]$ProcId, [string]$Jcmd)
+    $res = [PSCustomObject]@{ Ok = $false; Classes = @() }
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $Jcmd
+        $psi.Arguments = "$ProcId VM.class_hierarchy"
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $taskOut = $p.StandardOutput.ReadToEndAsync()
+        $taskErr = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(25000)) { try { $p.Kill() } catch { }; return $res }
+        $stdout = [string]$taskOut.Result
+        if ($p.ExitCode -ne 0 -or -not $stdout) { return $res }
+        $res.Ok = $true
+        $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($line in ($stdout -split "`r?`n")) {
+            $s = ($line -replace '^[\|\-\s]+', '').Trim()
+            if (-not $s -or $s -notmatch '^([^/]+)/') { continue }
+            $cn = $matches[1]
+            if ($cn -match '^\[|^\(' -or $cn -eq 'java.lang.Object') { continue }
+            # Skip the JDK, Minecraft and other standard libraries; these are not cheat code.
+            if ($cn -match '^(java|javax|jdk|sun|com\.sun|net\.minecraft|net\.minecraftforge|net\.neoforged|net\.fabricmc|org\.spongepowered|cpw\.mods|org\.lwjgl|io\.netty|org\.apache|com\.google|it\.unimi|com\.mojang|me\.steinborn\.krypton)\.') { continue }
+            if (@(Get-AllHits $cn).Count -gt 0) { [void]$set.Add($cn) }
+        }
+        $res.Classes = @($set | Sort-Object)
+        return $res
+    } catch { return $res }
 }
 
 # --------------------------------------------- Minecraft discovery -------
@@ -1291,6 +1424,19 @@ function Invoke-MinecraftChecks {
                             if (-not $ok) { Out-Finding Warn 'Versions' ("Version '{0}' uses a non-standard main class: {1}" -f $vn, $mc) $json }
                         }
                     } catch { }
+                }
+            }
+        }
+
+        # Loose program / jar files directly in the Minecraft folder (not inside mods)
+        foreach ($rf in @(Get-ChildItem -LiteralPath $root -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(jar|exe|dll|bat|cmd|ps1|vbs)$' })) {
+            if (Test-NameHits $rf.Name) {
+                Out-Finding Bad 'Minecraft' ("Cheat-related file in the Minecraft folder: {0}" -f $rf.Name) $rf.FullName
+            } elseif ($rf.Extension -match '(?i)^\.jar$') {
+                $rj = Invoke-JarDeepScan -Path $rf.FullName -SkipObf
+                $rHigh = @($rj.Flags | Where-Object { $_.Level -eq 'High' }).Count
+                if (@($rj.Clients).Count -gt 0 -or $rHigh -gt 0) {
+                    Out-Finding Bad 'Minecraft' ("Suspicious loose jar in the Minecraft folder: {0}" -f $rf.Name) ("Cheat client: " + (Join-Cap @($rj.Clients) 60) + "   High signs: " + $rHigh + "`n" + $rf.FullName)
                 }
             }
         }
@@ -2292,6 +2438,7 @@ if (-not $ModsOnly) {
     Invoke-SystemInfo
     Invoke-ServiceChecks
     Invoke-RegistryChecks
+    Invoke-InstalledAppsCheck
     Invoke-StartupChecks
     Invoke-EventChecks
     Invoke-PrefetchCheck
