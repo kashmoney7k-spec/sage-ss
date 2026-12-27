@@ -1,4 +1,4 @@
-﻿<#
+<#
     SageSS - Minecraft screen share analyzer
     Read-only scan of a Windows PC: system tampering checks, Minecraft installs,
     mod JAR analysis, version JAR analysis, running Java checks.
@@ -470,7 +470,7 @@ function Test-NameHits {
     return (@(Get-AllHits $Text).Count -gt 0)
 }
 
-# NFKC turns fullwidth letters (Ａｕｔｏ) into normal ASCII. Zero-width characters go away.
+# NFKC turns fullwidth letters (Auto) into normal ASCII. Zero-width characters go away.
 function ConvertTo-ScanText {
     param([string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return '' }
@@ -739,7 +739,7 @@ function Invoke-EventChecks {
     foreach ($c in $checks) {
         $r = Get-LatestEventTime -LogName $c.Log -Ids @($c.Id)
         if ($r.Time) {
-            Out-Finding $c.Sev 'Event log' ("{0} — {1}" -f $c.Title, $r.Time.ToString('yyyy-MM-dd HH:mm:ss')) $c.Note
+            Out-Finding $c.Sev 'Event log' ("{0} - {1}" -f $c.Title, $r.Time.ToString('yyyy-MM-dd HH:mm:ss')) $c.Note
         } elseif ($r.Error) {
             Out-Line ("  [ i] {0}: could not read ({1})" -f $c.Title, (Truncate-Text $r.Error 60)) -Color 'DarkGray'
         } else {
@@ -1055,11 +1055,11 @@ function Invoke-ProcessChecks {
                     }
                 }
                 $desc = switch -Regex ($name) {
-                    '(?i)javaagent|agentpath|agentlib' { 'Java agent loaded — code runs inside the game' }
-                    '(?i)xbootclasspath' { 'Boot class path changed — classes can be replaced' }
+                    '(?i)javaagent|agentpath|agentlib' { 'Java agent loaded - code runs inside the game' }
+                    '(?i)xbootclasspath' { 'Boot class path changed - classes can be replaced' }
                     '(?i)noverify|Xverify' { 'Bytecode verification disabled' }
                     '(?i)class\.loader' { 'System class loader replaced' }
-                    '(?i)allowAttachSelf' { 'Self-attach allowed — another process can inject code' }
+                    '(?i)allowAttachSelf' { 'Self-attach allowed - another process can inject code' }
                 }
                 Out-Finding Warn 'JVM' ("Suspicious JVM flag: {0}" -f (Truncate-Text $a 80)) ("$desc`n$detail").Trim()
             }
@@ -1330,17 +1330,17 @@ function Get-ObfFlags {
     $novP = [int][Math]::Round(($Stats.NoVowel / $t) * 100)
     $confP = [int][Math]::Round(($Stats.Confusion / $t) * 100)
     $chainP = [int][Math]::Round(($Stats.Chain3 / $t) * 100)
-    if ($numP -ge 20) { $flags.Add("Numeric class names — $numP% ($($Stats.Numeric) classes)") }
-    if ($uniP -ge 10) { $flags.Add("Unicode class names — $uniP% ($($Stats.Unicode) classes)") }
-    if ($Stats.Fullwidth -gt 0) { $flags.Add("Fullwidth Unicode class names — $fwP% ($($Stats.Fullwidth) classes)") }
-    if ($Stats.Japanese -gt 0) { $flags.Add("Japanese kana class names — $jpP% ($($Stats.Japanese) classes)") }
-    if ($s1P -ge 15) { $flags.Add("Single-letter class names — $s1P% ($($Stats.Single) classes)") }
-    if ($s2P -ge 20) { $flags.Add("Two-letter class names — $s2P% ($($Stats.Two) classes)") }
-    if ($gibP -ge 5) { $flags.Add("Gibberish class names — $gibP% ($($Stats.Gibberish) classes)") }
-    if ($novP -ge 8) { $flags.Add("No-vowel class names — $novP% ($($Stats.NoVowel) classes)") }
-    if ($confP -ge 3) { $flags.Add("Confusion-char class names (Il1O0/_) — $confP% ($($Stats.Confusion) classes)") }
-    if ($Stats.SingleCharPkg -ge 6) { $flags.Add("Single-char package paths — $($Stats.SingleCharPkg) path segments like a/b/c") }
-    if ($chainP -ge 25) { $flags.Add("Heavy obfuscation — $chainP% of classes use single-letter package paths (a/b/c style)") }
+    if ($numP -ge 20) { $flags.Add("Numeric class names - $numP% ($($Stats.Numeric) classes)") }
+    if ($uniP -ge 10) { $flags.Add("Unicode class names - $uniP% ($($Stats.Unicode) classes)") }
+    if ($Stats.Fullwidth -gt 0) { $flags.Add("Fullwidth Unicode class names - $fwP% ($($Stats.Fullwidth) classes)") }
+    if ($Stats.Japanese -gt 0) { $flags.Add("Japanese kana class names - $jpP% ($($Stats.Japanese) classes)") }
+    if ($s1P -ge 15) { $flags.Add("Single-letter class names - $s1P% ($($Stats.Single) classes)") }
+    if ($s2P -ge 20) { $flags.Add("Two-letter class names - $s2P% ($($Stats.Two) classes)") }
+    if ($gibP -ge 5) { $flags.Add("Gibberish class names - $gibP% ($($Stats.Gibberish) classes)") }
+    if ($novP -ge 8) { $flags.Add("No-vowel class names - $novP% ($($Stats.NoVowel) classes)") }
+    if ($confP -ge 3) { $flags.Add("Confusion-char class names (Il1O0/_) - $confP% ($($Stats.Confusion) classes)") }
+    if ($Stats.SingleCharPkg -ge 6) { $flags.Add("Single-char package paths - $($Stats.SingleCharPkg) path segments like a/b/c") }
+    if ($chainP -ge 25) { $flags.Add("Heavy obfuscation - $chainP% of classes use single-letter package paths (a/b/c style)") }
     return $flags
 }
 
@@ -1454,7 +1454,7 @@ function Invoke-JarDeepScan {
         foreach ($f in @(Get-ObfFlags -Stats $stats)) { $res.ObfFlags.Add($f) }
         foreach ($obName in $script:Obfuscators.Keys) {
             foreach ($tok in $script:Obfuscators[$obName]) {
-                if ($low.Contains($tok)) { $res.ObfFlags.Add("Known cheat obfuscator detected — $obName"); break }
+                if ($low.Contains($tok)) { $res.ObfFlags.Add("Known cheat obfuscator detected - $obName"); break }
             }
         }
     }
@@ -1466,29 +1466,29 @@ function Invoke-JarDeepScan {
     $flags = $res.Flags
     $hasRuntime = $low.Contains('java/lang/runtime') -and $low.Contains('getruntime') -and $low.Contains('exec')
     if ($hasRuntime) {
-        if ($obfHeavy) { Add-JFlag $flags 'High' 'Runs OS commands — Runtime.exec() inside obfuscated code' }
-        else { Add-JFlag $flags 'Med' 'Can run OS commands — Runtime.exec()' }
+        if ($obfHeavy) { Add-JFlag $flags 'High' 'Runs OS commands - Runtime.exec() inside obfuscated code' }
+        else { Add-JFlag $flags 'Med' 'Can run OS commands - Runtime.exec()' }
     }
-    if ($low.Contains('java/lang/processbuilder')) { Add-JFlag $flags 'Med' 'Can start programs — ProcessBuilder' }
+    if ($low.Contains('java/lang/processbuilder')) { Add-JFlag $flags 'Med' 'Can start programs - ProcessBuilder' }
     $hasOpen = $low.Contains('openconnection')
     if ($hasOpen -and $low.Contains('httpurlconnection') -and $low.Contains('fileoutputstream')) {
-        Add-JFlag $flags 'High' 'Downloads files from a remote server — HTTP + FileOutputStream'
+        Add-JFlag $flags 'High' 'Downloads files from a remote server - HTTP + FileOutputStream'
     }
     if ($hasOpen -and $low.Contains('setdooutput') -and $low.Contains('getoutputstream') -and $low.Contains('getproperty')) {
-        Add-JFlag $flags 'High' 'Sends local data to a remote server — HTTP POST with system properties'
+        Add-JFlag $flags 'High' 'Sends local data to a remote server - HTTP POST with system properties'
     }
     if ($low.Contains('discord.com/api/webhooks') -or $low.Contains('discordapp.com/api/webhooks')) {
-        Add-JFlag $flags 'High' 'Contains a Discord webhook — can send data to an external server'
+        Add-JFlag $flags 'High' 'Contains a Discord webhook - can send data to an external server'
     }
     if ($low.Contains('com/sun/tools/attach') -or $low.Contains('jdk/internal/attach')) {
-        Add-JFlag $flags 'High' 'Uses the JVM attach API — can inject code into another Java process'
+        Add-JFlag $flags 'High' 'Uses the JVM attach API - can inject code into another Java process'
     }
     $hasDefine = $low.Contains('defineclass')
     $hasUrlCl = $low.Contains('urlclassloader')
-    if ($hasDefine -and $low.Contains('java/util/base64')) { Add-JFlag $flags 'High' 'Loads hidden classes at runtime — Base64 + defineClass' }
-    elseif ($hasDefine -or $hasUrlCl) { Add-JFlag $flags 'Med' 'Loads classes at runtime — defineClass / URLClassLoader' }
+    if ($hasDefine -and $low.Contains('java/util/base64')) { Add-JFlag $flags 'High' 'Loads hidden classes at runtime - Base64 + defineClass' }
+    elseif ($hasDefine -or $hasUrlCl) { Add-JFlag $flags 'Med' 'Loads classes at runtime - defineClass / URLClassLoader' }
     if ($low.Contains('java/lang/instrument') -and ($low.Contains('premain') -or $low.Contains('agentmain'))) {
-        Add-JFlag $flags 'Med' 'Java instrumentation agent — premain/agentmain'
+        Add-JFlag $flags 'Med' 'Java instrumentation agent - premain/agentmain'
     }
     $cmdHit = $false
     foreach ($tok in @('cmd.exe', 'powershell.exe', 'powershell -', 'schtasks', 'regsvr32', 'mshta', 'wscript.shell', 'vssadmin', 'wevtutil', 'bitsadmin', 'certutil')) {
@@ -1496,18 +1496,18 @@ function Invoke-JarDeepScan {
     }
     if ($cmdHit) {
         if ($obfHeavy) { Add-JFlag $flags 'High' 'Contains Windows command strings inside obfuscated code' }
-        else { Add-JFlag $flags 'Med' 'Contains Windows command strings — can run scripts or change settings' }
+        else { Add-JFlag $flags 'Med' 'Contains Windows command strings - can run scripts or change settings' }
     }
-    if ($low.Contains('jnativehook')) { Add-JFlag $flags 'Med' 'Uses JNativeHook — global keyboard and mouse hook' }
+    if ($low.Contains('jnativehook')) { Add-JFlag $flags 'Med' 'Uses JNativeHook - global keyboard and mouse hook' }
     if ($res.ModId -and ($script:LegitModIds -contains $res.ModId.ToLowerInvariant())) {
         $danger = (@($flags | Where-Object { $_.Level -eq 'High' }).Count -gt 0) -or $obfHeavy
-        if ($danger) { Add-JFlag $flags 'High' "Fake mod identity — claims to be '$($res.ModId)' (a known legit mod) but has dangerous code" }
+        if ($danger) { Add-JFlag $flags 'High' "Fake mod identity - claims to be '$($res.ModId)' (a known legit mod) but has dangerous code" }
     }
 
     if ($res.HasNative) { $res.Notes.Add('Contains native libraries (.dll / .so)') }
     if ($nested.Count -gt 0) {
         $res.Notes.Add(("Nested JARs ({0}): {1}" -f $nested.Count, (Join-Cap $nested.ToArray() 90)))
-        if ($nested.Count -eq 1 -and $res.ClassCount -lt 3) { $res.Notes.Add("Hollow shell — only $($res.ClassCount) own class(es), wraps: " + $nested[0]) }
+        if ($nested.Count -eq 1 -and $res.ClassCount -lt 3) { $res.Notes.Add("Hollow shell - only $($res.ClassCount) own class(es), wraps: " + $nested[0]) }
         foreach ($nj in $nested) {
             $b = [IO.Path]::GetFileNameWithoutExtension($nj)
             if ($b -notmatch '\d' -and $b -notmatch '^(?i)(com|org|net|io|dev|me|xyz|gg|app|lib|fabric|quilt|forge|neoforge)[_-]') {
@@ -1765,7 +1765,7 @@ function Invoke-ModsScan {
                     $R.Category = $v.Category; $R.Level = $v.Level
                 }
                 if ($forged) {
-                    $msg = "Forged file — SHA-1 matches '$($R.ModTitle)' on Modrinth, but SHA-512 does not"
+                    $msg = "Forged file - SHA-1 matches '$($R.ModTitle)' on Modrinth, but SHA-512 does not"
                     $R.Flags = @([PSCustomObject]@{ Level = 'High'; Text = $msg }) + @($R.Flags)
                     $R.Category = 'Suspicious'; $R.Level = 'High'
                 }
@@ -1864,7 +1864,7 @@ function Show-ModsReport {
 
     if ($verified.Count -gt 0) {
         Out-Line ''
-        Out-Line ("  VERIFIED MODS ({0}) — hash matches Modrinth / Megabase" -f $verified.Count) -Color 'Green'
+        Out-Line ("  VERIFIED MODS ({0}) - hash matches Modrinth / Megabase" -f $verified.Count) -Color 'Green'
         Out-Line ('  ' + ('-' * 70)) -Color 'DarkGreen'
         foreach ($r in ($verified | Sort-Object FileName)) {
             $title = if ($r.ModTitle) { $r.ModTitle } else { $r.FileName }
@@ -1882,7 +1882,7 @@ function Show-ModsReport {
         if (@($r.Keywords).Count -gt 0) { $why += ('keywords (' + @($r.Keywords).Count + '): ' + (Join-Cap @($r.Keywords) 60)) }
         $detail = ($why -join ' | ')
         if (@($r.Notes).Count -gt 0) { $detail = ($detail + "`n" + (@($r.Notes) -join ' | ')).Trim() }
-        Add-Finding $sev $area ("{0} — suspicious [{1}]" -f $r.FileName, $r.Level.ToUpper()) $detail.Trim()
+        Add-Finding $sev $area ("{0} - suspicious [{1}]" -f $r.FileName, $r.Level.ToUpper()) $detail.Trim()
     }
 
     foreach ($r in $inj) {
@@ -1891,13 +1891,13 @@ function Show-ModsReport {
         $sev = if ($r.Level -eq 'High') { 'Bad' } else { 'Warn' }
         $ftext = @($r.Flags | ForEach-Object { $_.Text })
         if (@($r.Keywords).Count -gt 0) { $ftext += ('keywords: ' + (Join-Cap @($r.Keywords) 50)) }
-        Add-Finding $sev $area ("{0} — injection / bypass signs [{1}]" -f $r.FileName, $r.Level.ToUpper()) ($ftext -join "`n")
+        Add-Finding $sev $area ("{0} - injection / bypass signs [{1}]" -f $r.FileName, $r.Level.ToUpper()) ($ftext -join "`n")
     }
 
     foreach ($r in $obf) {
         Write-ResultCard -R $r
         $area = if ($r.Kind -eq 'version') { 'Versions' } else { 'Mods' }
-        Add-Finding Warn $area ("{0} — obfuscated code [{1}]" -f $r.FileName, $r.Level.ToUpper()) ((@($r.ObfFlags) | Select-Object -First 4) -join "`n")
+        Add-Finding Warn $area ("{0} - obfuscated code [{1}]" -f $r.FileName, $r.Level.ToUpper()) ((@($r.ObfFlags) | Select-Object -First 4) -join "`n")
     }
 
     foreach ($r in $failed) {
@@ -1910,14 +1910,14 @@ function Show-ModsReport {
 
     if ($unknown.Count -gt 0) {
         Out-Line ''
-        Out-Line ("  UNKNOWN MODS ({0}) — not in any database, no cheat signs found" -f $unknown.Count) -Color 'Yellow'
+        Out-Line ("  UNKNOWN MODS ({0}) - not in any database, no cheat signs found" -f $unknown.Count) -Color 'Yellow'
         Out-Line ('  ' + ('-' * 70)) -Color 'DarkYellow'
         foreach ($r in ($unknown | Sort-Object FileName)) {
             $src = if ($r.Source) { $r.Source } else { 'unknown' }
             Out-Line ("  [ ?] {0,-42} {1,-15} {2}" -f (Truncate-Text $r.FileName 42), (Truncate-Text $src 15), (Format-Size $r.Size)) -Color 'Gray'
         }
         Out-Line '        Ask where each unknown mod came from before you trust it.' -Color 'DarkYellow'
-        Add-Finding Info 'Mods' ("{0} unknown mod(s) — not in Modrinth or Megabase" -f $unknown.Count)
+        Add-Finding Info 'Mods' ("{0} unknown mod(s) - not in Modrinth or Megabase" -f $unknown.Count)
     }
 
     if ($Out.VerTotal -gt 0) {
@@ -1948,7 +1948,7 @@ function Show-Banner {
 }
 
 function Invoke-SelfElevate {
-    if ($script:IsAdmin -or $NoElevate) { return }
+    if ($script:IsAdmin -or $NoElevate -or $env:SAGESS_TEST) { return }
     $psArgs = $null
     if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
         $psArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
@@ -2013,12 +2013,12 @@ function Show-Summary {
     $line = '=' * 78
     if ($bad.Count -gt 0) {
         Out-Line $line -Color 'Red'
-        Out-Line ("  VERDICT: EVIDENCE FOUND — {0} high finding(s), {1} warning(s)" -f $bad.Count, $warn.Count) -Color 'Red'
+        Out-Line ("  VERDICT: EVIDENCE FOUND - {0} high finding(s), {1} warning(s)" -f $bad.Count, $warn.Count) -Color 'Red'
         Out-Line '  Review every item marked HIGH or WARN before you decide anything.' -Color 'White'
         Out-Line $line -Color 'Red'
     } elseif ($warn.Count -gt 0) {
         Out-Line $line -Color 'Yellow'
-        Out-Line ("  VERDICT: NEEDS MANUAL REVIEW — {0} warning(s), no high findings" -f $warn.Count) -Color 'Yellow'
+        Out-Line ("  VERDICT: NEEDS MANUAL REVIEW - {0} warning(s), no high findings" -f $warn.Count) -Color 'Yellow'
         Out-Line '  Look at the warnings one by one. A warning alone is not proof.' -Color 'White'
         Out-Line $line -Color 'Yellow'
     } else {
