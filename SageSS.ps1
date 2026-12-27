@@ -15,7 +15,7 @@ param(
 )
 
 $script:Version = '1.0.0'
-$script:SelfUrl = 'https://raw.githubusercontent.com/USER/REPO/main/sage-ss/SageSS.ps1'
+$script:SelfUrl = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'
 $script:UserAgent = "SageSS/$($script:Version) (Minecraft screenshare analyzer)"
 
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }

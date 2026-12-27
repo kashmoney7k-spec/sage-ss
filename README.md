@@ -33,18 +33,18 @@ It is read-only. It does not change, delete or upload anything.
 
 **Run it from Command Prompt (`cmd.exe`) only.** If the tool is started from a PowerShell window or another host, it stops and shows a message.
 
-Put `SageSS.ps1` in a public GitHub repo. Then staff open Command Prompt and paste this one line:
+The script is hosted in the public repo `kashmoney7k-spec/sage-ss`. Staff open Command Prompt and paste this one line:
 
 ```bat
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Expression (Invoke-RestMethod 'https://raw.githubusercontent.com/USER/REPO/main/sage-ss/SageSS.ps1')"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Expression (Invoke-RestMethod 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1')"
 ```
 
-Change `USER/REPO` in the URL. Also set `$script:SelfUrl` near the top of the script to the same URL. When the tool needs admin rights, it opens a new Command Prompt window and runs itself there.
+When the tool needs admin rights, it opens a new Command Prompt window and runs itself there.
 
-Local use (type this in Command Prompt):
+Local use (type this in Command Prompt, from the folder with `SageSS.ps1`):
 
 ```bat
-powershell -NoProfile -ExecutionPolicy Bypass -File sage-ss\SageSS.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File SageSS.ps1
 ```
 
 Switches: `-ModsOnly`, `-SystemOnly`, `-NoReport`, `-NoElevate`, `-NoPause`, `-ModsPath "D:\mc\mods"`, `-ReportPath "C:\out.txt"`.
