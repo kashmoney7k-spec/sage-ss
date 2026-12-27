@@ -19,7 +19,8 @@ It is read-only. It does not change, delete or upload anything.
 - Running processes and Java: `-javaagent`, `-agentpath`, `-noverify`, `--gameDir`, `--version`
 
 **Minecraft**
-- Finds every install: official, Prism, MultiMC, Modrinth App, CurseForge, profile gameDirs, running game
+- Finds every install: official, Prism, MultiMC, Modrinth App (all profiles), CurseForge (all instances), profile gameDirs, running game
+- Top block: "CHEATS FOUND IN MODS FOLDER: N" and "LAUNCHED IN LAST GAME RUN: ..." - reads the Minecraft game log (`latest.log`) and shows which flagged mods were actually loaded (Fabric mod list, Forge / NeoForge mod files). The same line is added to the VERDICT.
 - Cheat client folders, cheat config names, cheat keywords in `latest.log` / `debug.log`
 - `versions`: cheat client versions, non-standard `mainClass`, version jars compared with the official Mojang client hash (real vanilla jars are skipped)
 - Mods: SHA-1 lookup on Modrinth and Megabase, SHA-512 forgery check, deep scan of each unknown jar:

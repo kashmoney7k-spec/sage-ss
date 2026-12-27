@@ -14,7 +14,7 @@ param(
     [string]$ReportPath = ''
 )
 
-$script:Version = '1.0.0'
+$script:Version = '1.1.0'
 $script:SelfUrl = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'
 $script:UserAgent = "SageSS/$($script:Version) (Minecraft screenshare analyzer)"
 
@@ -1161,6 +1161,15 @@ function Get-MinecraftLayout {
                 $candMods.Add((Join-Path $inst.FullName 'mods'))
             }
         }
+        foreach ($extraDir in @((Join-Path $root 'profiles'), (Join-Path $root 'minecraft\Instances'), (Join-Path $root 'Instances'))) {
+            if (Test-Path -LiteralPath $extraDir) {
+                foreach ($inst in @(Get-ChildItem -LiteralPath $extraDir -Directory -ErrorAction SilentlyContinue)) {
+                    $candMods.Add((Join-Path $inst.FullName 'mods'))
+                    $candMods.Add((Join-Path $inst.FullName 'minecraft\mods'))
+                    $candMods.Add((Join-Path $inst.FullName '.minecraft\mods'))
+                }
+            }
+        }
         $verRoot = Join-Path $root 'versions'
         if (Test-Path -LiteralPath $verRoot) {
             foreach ($vd in @(Get-ChildItem -LiteralPath $verRoot -Directory -ErrorAction SilentlyContinue)) {
@@ -1616,7 +1625,127 @@ function New-JarResult {
         Size = $Size; Sha1 = $Sha1; Source = $null; ModTitle = ''
         Category = 'Unknown'; Level = ''
         Clients = @(); Keywords = @(); Flags = @(); ObfFlags = @(); Notes = @()
+        Loaded = $null; LoadedDetail = ''
     }
+}
+
+function Get-ModMatchTokens {
+    param($R)
+    $tokens = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $fn = [IO.Path]::GetFileNameWithoutExtension([string]$R.FileName)
+    if ($fn) { [void]$tokens.Add($fn.ToLowerInvariant()) }
+    $b = $fn
+    for ($k = 0; $k -lt 4; $k++) {
+        $nb = $b -replace '(?i)[-_.]v?\d[\w.+\-]*$', ''
+        if ($nb -eq $b -or -not $nb) { break }
+        $b = $nb
+    }
+    if ($b -and $b -ne $fn) { [void]$tokens.Add($b.ToLowerInvariant()) }
+    foreach ($c in @($R.Clients)) {
+        $cl = ([string]$c).ToLowerInvariant()
+        if ($cl.Length -ge 4) { [void]$tokens.Add($cl) }
+    }
+    return @($tokens)
+}
+
+function Get-GameLogSummary {
+    param($Layout)
+    $logs = [System.Collections.Generic.List[object]]::new()
+    $seen = @{}
+    $runningDirs = @()
+    foreach ($jp in @($script:JavaProcs)) {
+        if ($jp.GameDir) { $runningDirs += ([string]$jp.GameDir).TrimEnd('\').ToLowerInvariant() }
+    }
+    $logDirs = [System.Collections.Generic.List[string]]::new()
+    $seenDirs = @{}
+    foreach ($mf in @($Layout.ModsFolders)) {
+        $gd = Split-Path -Path $mf -Parent
+        if (-not $gd) { continue }
+        $k = $gd.ToLowerInvariant()
+        if ($seenDirs.ContainsKey($k)) { continue }
+        $seenDirs[$k] = $true
+        $logDirs.Add($gd)
+    }
+    foreach ($gd in $logDirs) {
+        foreach ($ln in @('latest.log', 'debug.log')) {
+            $lp = Join-Path (Join-Path $gd 'logs') $ln
+            if (-not (Test-Path -LiteralPath $lp)) { continue }
+            $key = $lp.ToLowerInvariant()
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            $ids = [System.Collections.Generic.List[string]]::new()
+            $files = [System.Collections.Generic.List[string]]::new()
+            try {
+                $fs = [IO.File]::Open($lp, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                try {
+                    $sr = New-Object IO.StreamReader($fs)
+                    $fabric = $false
+                    $n = 0
+                    while ($null -ne ($line = $sr.ReadLine())) {
+                        $n++
+                        if ($n -gt 3000) { break }
+                        if ($line.Length -gt 1500) { $line = $line.Substring(0, 1500) }
+                        if ($line -match '(?i)Loading\s+\d+\s+mods') { $fabric = $true; continue }
+                        if ($fabric) {
+                            if ($line -match '^\s+-\s+(\S+)(?:\s+\S+)?\s*$') {
+                                $id = $matches[1].Trim().ToLowerInvariant()
+                                if ($id) { [void]$ids.Add($id) }
+                                continue
+                            }
+                            if ($line -match '^\s+[|\\]--\s') { continue }
+                            $fabric = $false
+                        }
+                        if ($line -match '(?i)Found mod file\s+"?(.+?)"?\s+of type') {
+                            $mf2 = $matches[1].Trim()
+                            [void]$files.Add($mf2.ToLowerInvariant())
+                            [void]$files.Add(([IO.Path]::GetFileName($mf2)).ToLowerInvariant())
+                            continue
+                        }
+                        if ($line -match '(?i)^\s*Mod File:\s*(.+?)\s*$') {
+                            $mf2 = $matches[1].Trim()
+                            [void]$files.Add($mf2.ToLowerInvariant())
+                            [void]$files.Add(([IO.Path]::GetFileName($mf2)).ToLowerInvariant())
+                            continue
+                        }
+                        if ($line -match '^\s*\|\s*[A-Z]{2,6}\s*\|\s*([A-Za-z0-9_.\-+]+)\s*\|') {
+                            [void]$ids.Add($matches[1].ToLowerInvariant())
+                        }
+                    }
+                } finally { $fs.Close() }
+            } catch { continue }
+            if ($ids.Count -eq 0 -and $files.Count -eq 0) { continue }
+            $fi = Get-Item -LiteralPath $lp -ErrorAction SilentlyContinue
+            $isCur = $false
+            if ($fi -and ($runningDirs -contains $gd.ToLowerInvariant()) -and (((Get-Date) - $fi.LastWriteTime).TotalMinutes -lt 30)) { $isCur = $true }
+            $logs.Add([PSCustomObject]@{ Path = $lp; GameDir = $gd; When = $(if ($fi) { $fi.LastWriteTime } else { $null }); IsCurrent = $isCur; ModIds = @($ids); ModFiles = @($files) })
+        }
+    }
+    return @($logs)
+}
+
+function Find-LoadedModMatch {
+    param($R, $Logs)
+    $tokens = @(Get-ModMatchTokens -R $R)
+    $fname = ([string]$R.FileName).ToLowerInvariant()
+    foreach ($log in @($Logs)) {
+        $hit = $null
+        if (@($log.ModFiles) -contains $fname) { $hit = 'file ' + $R.FileName }
+        if (-not $hit) {
+            foreach ($id in @($log.ModIds)) {
+                foreach ($t in $tokens) {
+                    if ($t -eq $id) { $hit = 'mod id ' + $id; break }
+                    if ($t.Length -ge 5 -and $id.StartsWith($t + '-')) { $hit = 'mod id ' + $id; break }
+                }
+                if ($hit) { break }
+            }
+        }
+        if ($hit) {
+            $runTxt = if ($log.IsCurrent) { 'game open now' } else { 'last run' }
+            $when = if ($log.When) { ([datetime]$log.When).ToString('yyyy-MM-dd HH:mm') } else { '?' }
+            return ("{0}, {1}, log time {2}" -f $hit, $runTxt, $when)
+        }
+    }
+    return $null
 }
 
 function Invoke-ModsScan {
@@ -1813,7 +1942,19 @@ function Invoke-ModsScan {
     }
     if ($scanTotal -gt 0) { Clear-ProgressLine }
 
-    return [PSCustomObject]@{ Mods = $results; VersionFlagged = $verResults; VerClean = $verClean; VerTotal = $verJars.Count; ModTotal = $modJars.Count }
+    # 6. was a flagged mod loaded in the last game run? (Minecraft logs)
+    $gameLogs = @()
+    try { $gameLogs = @(Get-GameLogSummary -Layout $Layout) } catch { $gameLogs = @() }
+    if ($gameLogs.Count -gt 0) {
+        foreach ($R in $results) {
+            if ($R.Category -ne 'Suspicious' -and $R.Category -ne 'Injection') { continue }
+            $m = $null
+            try { $m = Find-LoadedModMatch -R $R -Logs $gameLogs } catch { $m = $null }
+            if ($m) { $R.Loaded = $true; $R.LoadedDetail = $m } else { $R.Loaded = $false }
+        }
+    }
+
+    return [PSCustomObject]@{ Mods = $results; VersionFlagged = $verResults; VerClean = $verClean; VerTotal = $verJars.Count; ModTotal = $modJars.Count; Logs = $gameLogs }
 }
 
 # ------------------------------------------------------------ report ------
@@ -1832,6 +1973,8 @@ function Write-ResultCard {
     Out-Line ("  Path: {0}" -f $R.FilePath) -Color 'DarkGray'
     if ($R.ModTitle) { Out-Line ("  Project: {0}" -f $R.ModTitle) -Color 'DarkGray' }
     if ($R.Source) { Out-Line ("  Source : {0}" -f $R.Source) -Color 'DarkGray' }
+    if ($R.Loaded -eq $true) { Out-Line ("  Loaded : YES - {0}" -f $R.LoadedDetail) -Color 'Red' }
+    elseif ($R.Loaded -eq $false) { Out-Line '  Loaded : no - not seen in the game log' -Color 'Yellow' }
     if (@($R.Clients).Count -gt 0) { Out-Line ("  Client : {0}" -f (@($R.Clients) -join ', ')) -Color 'Red' }
     if (@($R.Keywords).Count -gt 0) {
         Out-Line ("  Keywords ({0}): {1}" -f @($R.Keywords).Count, (Join-Cap @($R.Keywords) 88)) -Color 'Yellow'
@@ -1861,6 +2004,36 @@ function Show-ModsReport {
     $susp = @($all | Where-Object { $_.Category -eq 'Suspicious' } | Sort-Object @{ Expression = { if ($_.Level -eq 'High') { 0 } else { 1 } } }, FileName)
     $inj = @($all | Where-Object { $_.Category -eq 'Injection' } | Sort-Object @{ Expression = { if ($_.Level -eq 'High') { 0 } else { 1 } } }, FileName)
     $obf = @($all | Where-Object { $_.Category -eq 'Obfuscated' } | Sort-Object @{ Expression = { if ($_.Level -eq 'Med') { 0 } else { 1 } } }, FileName)
+
+    $cheat = @($all | Where-Object { $_.Kind -eq 'mod' -and ($_.Category -eq 'Suspicious' -or ($_.Category -eq 'Injection' -and $_.Level -eq 'High')) } | Sort-Object FileName)
+    $gameLogs = @($Out.Logs)
+    $loadedCheat = @($cheat | Where-Object { $_.Loaded -eq $true })
+    Out-Line ''
+    $qaBar = '=' * 74
+    $qaCol = if ($cheat.Count -gt 0) { 'Red' } else { 'Green' }
+    Out-Line $qaBar -Color $qaCol
+    if ($cheat.Count -gt 0) {
+        Out-Line ("  CHEATS FOUND IN MODS FOLDER: {0}" -f $cheat.Count) -Color 'Red'
+        foreach ($r in ($cheat | Select-Object -First 12)) {
+            Out-Line ("    - {0}   [{1} {2}]" -f $r.FileName, $r.Category, $r.Level) -Color 'Red'
+        }
+        if ($cheat.Count -gt 12) { Out-Line ("    ... and {0} more" -f ($cheat.Count - 12)) -Color 'Red' }
+    } else {
+        Out-Line '  CHEATS FOUND IN MODS FOLDER: 0' -Color 'Green'
+    }
+    if ($gameLogs.Count -eq 0) {
+        Out-Line '  LAUNCHED IN LAST GAME RUN  : unknown - no Minecraft game log found' -Color 'Yellow'
+    } elseif ($loadedCheat.Count -gt 0) {
+        Out-Line ("  LAUNCHED IN LAST GAME RUN  : YES - {0} cheat mod(s) were loaded" -f $loadedCheat.Count) -Color 'Red'
+        foreach ($r in $loadedCheat) { Out-Line ("    - {0}   ({1})" -f $r.FileName, $r.LoadedDetail) -Color 'Red' }
+    } else {
+        Out-Line '  LAUNCHED IN LAST GAME RUN  : no flagged mod was loaded' -Color 'Green'
+    }
+    if ($gameLogs.Count -gt 0) {
+        $logPaths = @($gameLogs | ForEach-Object { $_.Path } | Select-Object -Unique)
+        Out-Line ("  Game logs checked ({0}): {1}" -f $logPaths.Count, (Join-Cap $logPaths 140)) -Color 'DarkGray'
+    }
+    Out-Line $qaBar -Color $qaCol
 
     if ($verified.Count -gt 0) {
         Out-Line ''
@@ -1973,6 +2146,7 @@ function Invoke-SelfElevate {
 function Show-Summary {
     param($ModOut)
     Out-Section 'Summary'
+    $cheatMods = @(); $loadedMods = @(); $loadTxt = 'n/a'
     if ($ModOut) {
         $mods = @($ModOut.Mods)
         Out-Line ("  Mods scanned      : {0}" -f $mods.Count) -Color 'White'
@@ -1984,6 +2158,13 @@ function Show-Summary {
         Out-Line ("    Unreadable      : {0}" -f @($mods | Where-Object { $_.Category -eq 'Failed' }).Count) -Color 'Yellow'
         $verFlagged = @($ModOut.VersionFlagged | Where-Object { $_.Category -ne 'VersionCustom' }).Count
         Out-Line ("  Version jars      : {0} checked, {1} official/known, {2} flagged" -f $ModOut.VerTotal, $ModOut.VerClean, $verFlagged) -Color 'White'
+        $cheatMods = @($mods | Where-Object { $_.Category -eq 'Suspicious' -or ($_.Category -eq 'Injection' -and $_.Level -eq 'High') })
+        $loadedMods = @($cheatMods | Where-Object { $_.Loaded -eq $true })
+        if (@($ModOut.Logs).Count -eq 0) { $loadTxt = 'unknown (no game log)' } else { $loadTxt = [string]$loadedMods.Count }
+        $cheatCol = if ($cheatMods.Count -gt 0) { 'Red' } else { 'Green' }
+        $loadCol = if ($loadedMods.Count -gt 0) { 'Red' } elseif ($loadTxt -like 'unknown*') { 'Yellow' } else { 'Green' }
+        Out-Line ("  Cheat mods in mods folder : {0}" -f $cheatMods.Count) -Color $cheatCol
+        Out-Line ("  Loaded in last game run    : {0}" -f $loadTxt) -Color $loadCol
     }
     $bad = @($script:Findings | Where-Object { $_.Severity -eq 'Bad' })
     $warn = @($script:Findings | Where-Object { $_.Severity -eq 'Warn' })
@@ -2015,16 +2196,19 @@ function Show-Summary {
         Out-Line $line -Color 'Red'
         Out-Line ("  VERDICT: EVIDENCE FOUND - {0} high finding(s), {1} warning(s)" -f $bad.Count, $warn.Count) -Color 'Red'
         Out-Line '  Review every item marked HIGH or WARN before you decide anything.' -Color 'White'
+        if ($ModOut) { Out-Line ("  Mods folder: {0} cheat mod(s)   |   Loaded in last game run: {1}" -f $cheatMods.Count, $loadTxt) -Color 'White' }
         Out-Line $line -Color 'Red'
     } elseif ($warn.Count -gt 0) {
         Out-Line $line -Color 'Yellow'
         Out-Line ("  VERDICT: NEEDS MANUAL REVIEW - {0} warning(s), no high findings" -f $warn.Count) -Color 'Yellow'
         Out-Line '  Look at the warnings one by one. A warning alone is not proof.' -Color 'White'
+        if ($ModOut) { Out-Line ("  Mods folder: {0} cheat mod(s)   |   Loaded in last game run: {1}" -f $cheatMods.Count, $loadTxt) -Color 'White' }
         Out-Line $line -Color 'Yellow'
     } else {
         Out-Line $line -Color 'Green'
         Out-Line '  VERDICT: NO CHEAT EVIDENCE FOUND' -Color 'Green'
         Out-Line '  No high or medium findings.' -Color 'White'
+        if ($ModOut) { Out-Line ("  Mods folder: {0} cheat mod(s)   |   Loaded in last game run: {1}" -f $cheatMods.Count, $loadTxt) -Color 'White' }
         Out-Line $line -Color 'Green'
     }
 }
