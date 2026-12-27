@@ -14,7 +14,7 @@ param(
     [string]$ReportPath = ''
 )
 
-$script:Version = '1.2.0'
+$script:Version = '1.3.0'
 $script:SelfUrl = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'
 $script:UserAgent = "SageSS/$($script:Version) (Minecraft screenshare analyzer)"
 
@@ -42,6 +42,12 @@ function Out-Line {
     Add-ReportLine $Text
 }
 
+function Out-Bold {
+    param([Parameter(Position = 0)][string]$Text = '', [ConsoleColor]$Color = [ConsoleColor]::White, [ConsoleColor]$Back = [ConsoleColor]::Red)
+    Write-Host $Text -ForegroundColor $Color -BackgroundColor $Back
+    Add-ReportLine $Text
+}
+
 function Add-Finding {
     param(
         [ValidateSet('Bad', 'Warn', 'Info', 'Ok')][string]$Severity,
@@ -63,7 +69,11 @@ function Out-Finding {
     Add-Finding -Severity $Severity -Area $Area -Title $Title -Detail $Detail
     $tag = switch ($Severity) { 'Bad' { '[!!]' } 'Warn' { '[! ]' } 'Info' { '[ i]' } 'Ok' { '[ok]' } }
     $color = switch ($Severity) { 'Bad' { 'Red' } 'Warn' { 'Yellow' } 'Info' { 'DarkCyan' } 'Ok' { 'Green' } }
-    Out-Line ("  {0} {1}" -f $tag, $Title) -Color $color
+    if ($Severity -eq 'Bad') {
+        Out-Bold ("  {0} {1}" -f $tag, $Title)
+    } else {
+        Out-Line ("  {0} {1}" -f $tag, $Title) -Color $color
+    }
     if ($Detail) {
         foreach ($l in ($Detail -split "`r?`n")) {
             Out-Line ("       {0}" -f $l) -Color 'DarkGray'
@@ -2004,7 +2014,10 @@ function Write-ResultCard {
     $lvlTxt = if ($R.Level) { " [$($R.Level.ToUpper())]" } else { '' }
     Out-Line ''
     Out-Line ('  ' + ('-' * 74)) -Color $bar
-    Out-Line ("  [{0}]{1} {2}   ({3})" -f $tag, $lvlTxt, $R.FileName, (Format-Size $R.Size)) -Color $col
+    $hdr = "  [{0}]{1} {2}   ({3})" -f $tag, $lvlTxt, $R.FileName, (Format-Size $R.Size)
+    if ($R.Category -eq 'Suspicious') { Out-Bold $hdr }
+    elseif ($R.Category -eq 'Injection') { Out-Bold $hdr -Back DarkMagenta }
+    else { Out-Line $hdr -Color $col }
     Out-Line ("  Path: {0}" -f $R.FilePath) -Color 'DarkGray'
     if ($R.ModTitle) { Out-Line ("  Project: {0}" -f $R.ModTitle) -Color 'DarkGray' }
     if ($R.Source) { Out-Line ("  Source : {0}" -f $R.Source) -Color 'DarkGray' }
@@ -2048,19 +2061,19 @@ function Show-ModsReport {
     $qaCol = if ($cheat.Count -gt 0) { 'Red' } else { 'Green' }
     Out-Line $qaBar -Color $qaCol
     if ($cheat.Count -gt 0) {
-        Out-Line ("  CHEATS FOUND IN MODS FOLDER: {0}" -f $cheat.Count) -Color 'Red'
+        Out-Bold ("  >>> CHEATS FOUND IN MODS FOLDER: {0} <<<" -f $cheat.Count)
         foreach ($r in ($cheat | Select-Object -First 12)) {
-            Out-Line ("    - {0}   [{1} {2}]" -f $r.FileName, $r.Category, $r.Level) -Color 'Red'
+            Out-Bold ("    > {0}   [{1} {2}]" -f $r.FileName, $r.Category, $r.Level) -Back DarkRed
         }
-        if ($cheat.Count -gt 12) { Out-Line ("    ... and {0} more" -f ($cheat.Count - 12)) -Color 'Red' }
+        if ($cheat.Count -gt 12) { Out-Bold ("    ... and {0} more" -f ($cheat.Count - 12)) -Back DarkRed }
     } else {
         Out-Line '  CHEATS FOUND IN MODS FOLDER: 0' -Color 'Green'
     }
     if ($gameLogs.Count -eq 0) {
         Out-Line '  LAUNCHED IN LAST GAME RUN  : unknown - no Minecraft game log found' -Color 'Yellow'
     } elseif ($loadedCheat.Count -gt 0) {
-        Out-Line ("  LAUNCHED IN LAST GAME RUN  : YES - {0} cheat mod(s) were loaded" -f $loadedCheat.Count) -Color 'Red'
-        foreach ($r in $loadedCheat) { Out-Line ("    - {0}   ({1})" -f $r.FileName, $r.LoadedDetail) -Color 'Red' }
+        Out-Bold ("  >>> LAUNCHED IN LAST GAME RUN: YES - {0} cheat mod(s) were loaded <<<" -f $loadedCheat.Count)
+        foreach ($r in $loadedCheat) { Out-Bold ("    > {0}   ({1})" -f $r.FileName, $r.LoadedDetail) -Back DarkRed }
     } else {
         Out-Line '  LAUNCHED IN LAST GAME RUN  : no flagged mod was loaded' -Color 'Green'
     }
@@ -2198,8 +2211,10 @@ function Show-Summary {
         if (@($ModOut.Logs).Count -eq 0) { $loadTxt = 'unknown (no game log)' } else { $loadTxt = [string]$loadedMods.Count }
         $cheatCol = if ($cheatMods.Count -gt 0) { 'Red' } else { 'Green' }
         $loadCol = if ($loadedMods.Count -gt 0) { 'Red' } elseif ($loadTxt -like 'unknown*') { 'Yellow' } else { 'Green' }
-        Out-Line ("  Cheat mods in mods folder : {0}" -f $cheatMods.Count) -Color $cheatCol
-        Out-Line ("  Loaded in last game run    : {0}" -f $loadTxt) -Color $loadCol
+        if ($cheatMods.Count -gt 0) { Out-Bold ("  >>> Cheat mods in mods folder : {0} <<<" -f $cheatMods.Count)
+        } else { Out-Line ("  Cheat mods in mods folder : {0}" -f $cheatMods.Count) -Color $cheatCol }
+        if ($loadedMods.Count -gt 0) { Out-Bold ("  >>> Loaded in last game run : {0} - YES <<<" -f $loadTxt) }
+        else { Out-Line ("  Loaded in last game run    : {0}" -f $loadTxt) -Color $loadCol }
     }
     $bad = @($script:Findings | Where-Object { $_.Severity -eq 'Bad' })
     $warn = @($script:Findings | Where-Object { $_.Severity -eq 'Warn' })
@@ -2210,7 +2225,7 @@ function Show-Summary {
         Out-Line '  No high or medium findings. Unknown mods still need a quick look.' -Color 'Green'
     } else {
         foreach ($f in $bad) {
-            Out-Line ("  [HIGH]  {0}: {1}" -f $f.Area, $f.Title) -Color 'Red'
+            Out-Bold ("  [HIGH]  {0}: {1}" -f $f.Area, $f.Title) -Back DarkRed
             if ($f.Detail) {
                 $first = @($f.Detail -split "`n")[0]
                 Out-Line ("          {0}" -f (Truncate-Text $first 140)) -Color 'DarkGray'
@@ -2229,7 +2244,7 @@ function Show-Summary {
     $line = '=' * 78
     if ($bad.Count -gt 0) {
         Out-Line $line -Color 'Red'
-        Out-Line ("  VERDICT: EVIDENCE FOUND - {0} high finding(s), {1} warning(s)" -f $bad.Count, $warn.Count) -Color 'Red'
+        Out-Bold ("  >>> VERDICT: EVIDENCE FOUND - {0} high finding(s), {1} warning(s) <<<" -f $bad.Count, $warn.Count)
         Out-Line '  Review every item marked HIGH or WARN before you decide anything.' -Color 'White'
         if ($ModOut) { Out-Line ("  Mods folder: {0} cheat mod(s)   |   Loaded in last game run: {1}" -f $cheatMods.Count, $loadTxt) -Color 'White' }
         Out-Line $line -Color 'Red'

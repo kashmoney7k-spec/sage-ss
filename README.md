@@ -15,6 +15,7 @@ It is read-only. It does not change, delete or upload anything.
 - Prefetch: hidden / read-only / duplicate files, cheat-named programs
 - Recycle Bin: recovers original file names and delete times from `$I` files
 - PowerShell history: flags delete / clear / download / cheat commands
+- Cheat findings are printed in bold white on a red background, so they stand out in the console
 - Recent files, Desktop, Downloads, Documents, Temp
 - Cheat launcher programs (exe / msi / dll) in Desktop / Downloads / Documents: checks the file details inside the program too, so a renamed launcher is still found; cheat client data folders in AppData and Temp
 - Running processes and Java: `-javaagent`, `-agentpath`, `-noverify`, `--gameDir`, `--version`
