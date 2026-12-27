@@ -19,6 +19,12 @@ It is read-only. It does not change, delete or upload anything.
 - Recent files, Desktop, Downloads, Documents, Temp
 - Cheat launcher programs (exe / msi / dll) in Desktop / Downloads / Documents: checks the file details inside the program too, so a renamed launcher is still found; cheat client data folders in AppData and Temp
 - Installed programs list, exe paths of running programs, loose jar/exe files in the Minecraft folder, top-level folders on all drives
+- Programs that were run: UserAssist, MUI cache and AppCompat store (shows cheat programs that were started, with the last run time, even if the file was deleted later)
+- Browser history and downloads (Chrome, Edge, Brave, Vivaldi, Chromium, Firefox): cheat sites and cheat file downloads
+- Hosts file and DNS cache: cheat website names
+- Defender exclusions: cheat-named paths or programs Defender was told to ignore
+- Archives (zip / jar / mrpack) in Desktop and Downloads: cheat file names inside the archive
+- WMI event subscriptions (hidden auto-start)
 - Running processes and Java: `-javaagent`, `-agentpath`, `-noverify`, `--gameDir`, `--version`
 - Injected clients in the running game: DLL modules loaded into the Java process, and all class names loaded inside the game (jcmd), so a client that is injected with no mod jar is still found
 

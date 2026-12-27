@@ -14,7 +14,7 @@ param(
     [string]$ReportPath = ''
 )
 
-$script:Version = '1.4.0'
+$script:Version = '1.5.0'
 $script:SelfUrl = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'
 $script:UserAgent = "SageSS/$($script:Version) (Minecraft screenshare analyzer)"
 
@@ -1068,6 +1068,293 @@ function Invoke-UserFolderCheck {
             Out-Finding Warn 'Temp' ("Cheat-related file in Temp: {0}" -f $c.Name) $c.FullName
         }
     }
+}
+
+# ------------------------------------------- deeper evidence trails -------
+function ConvertFrom-Rot13 {
+    param([string]$Text)
+    if (-not $Text) { return '' }
+    $sb = New-Object Text.StringBuilder
+    foreach ($ch in $Text.ToCharArray()) {
+        $c = [int]$ch
+        if ($c -ge 65 -and $c -le 90) { [void]$sb.Append([char](65 + (($c - 65 + 13) % 26))) }
+        elseif ($c -ge 97 -and $c -le 122) { [void]$sb.Append([char](97 + (($c - 97 + 13) % 26))) }
+        else { [void]$sb.Append($ch) }
+    }
+    return $sb.ToString()
+}
+
+function Get-UserAssistTime {
+    param([byte[]]$Data)
+    try {
+        if ($Data -and $Data.Length -ge 68) {
+            $ft = [BitConverter]::ToInt64($Data, 60)
+            if ($ft -gt 0) { return [DateTime]::FromFileTime($ft) }
+        }
+    } catch { }
+    return $null
+}
+
+function Invoke-ExecutionTrailCheck {
+    Out-Section 'Programs that were run (execution traces)'
+    # UserAssist: programs started from Explorer or the Start menu. Names are ROT13.
+    $ua = 0; $uaHits = 0; $recentRun = 0
+    try {
+        $base = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist'
+        if (Test-Path $base) {
+            foreach ($g in @(Get-ChildItem -Path $base -ErrorAction SilentlyContinue)) {
+                $ck = Join-Path $g.PSPath 'Count'
+                if (-not (Test-Path -LiteralPath $ck)) { continue }
+                $props = Get-ItemProperty -LiteralPath $ck -ErrorAction SilentlyContinue
+                if (-not $props) { continue }
+                foreach ($p in $props.PSObject.Properties) {
+                    if ($p.Name -like 'PS*') { continue }
+                    $ua++
+                    $nm = ConvertFrom-Rot13 $p.Name
+                    $when = $null
+                    try { $when = Get-UserAssistTime ([byte[]]$p.Value) } catch { }
+                    if (Test-NameHits $nm) {
+                        $uaHits++
+                        if ($uaHits -le 8) {
+                            $dt = ''
+                            if ($when) { $dt = "Last run: " + $when.ToString('yyyy-MM-dd HH:mm:ss') + "`n" }
+                            Out-Finding Bad 'UserAssist' ("Cheat program was started: {0}" -f (Truncate-Text $nm 90)) ($dt + $nm)
+                        }
+                    } elseif ($when -and $when -gt (Get-Date).AddDays(-14)) { $recentRun++ }
+                }
+            }
+        }
+    } catch { }
+    if ($uaHits -eq 0) { Out-Line ("  [ok] UserAssist: {0} program(s) checked, none match a cheat name ({1} started in the last 14 days)" -f $ua, $recentRun) -Color 'Green' }
+
+    # MUI cache and AppCompat store: paths of programs that were started.
+    $stores = @(
+        @{ Name = 'MUI cache'; Path = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache' },
+        @{ Name = 'AppCompat store'; Path = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store' }
+    )
+    foreach ($st in $stores) {
+        $cnt = 0; $hits = 0
+        try {
+            if (Test-Path -LiteralPath $st.Path) {
+                $sprops = Get-ItemProperty -LiteralPath $st.Path -ErrorAction SilentlyContinue
+                if ($sprops) {
+                    foreach ($p in $sprops.PSObject.Properties) {
+                        if ($p.Name -like 'PS*') { continue }
+                        $cnt++
+                        $txt = [string]$p.Name
+                        if ($p.Value -is [string]) { $txt = $txt + ' | ' + [string]$p.Value }
+                        if (Test-NameHits $txt) {
+                            $hits++
+                            if ($hits -le 6) { Out-Finding Bad $st.Name ("Cheat program path in {0}" -f $st.Name) (Truncate-Text $txt 150) }
+                        }
+                    }
+                }
+            }
+        } catch { }
+        if ($hits -eq 0) { Out-Line ("  [ok] {0}: {1} entry(s), none match a cheat name" -f $st.Name, $cnt) -Color 'Green' }
+    }
+}
+
+function Get-PrintableUrls {
+    param([string]$Text)
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if (-not $Text) { return @() }
+    foreach ($m in [regex]::Matches($Text, 'https?://[A-Za-z0-9\-\._~:/%\?#\[\]@!\$&''\(\)\*\+,;=]{4,200}')) { [void]$seen.Add($m.Value) }
+    return @($seen)
+}
+
+function Invoke-BrowserHistoryCheck {
+    Out-Section 'Browser history and downloads'
+    $files = @()
+    $local = $env:LOCALAPPDATA
+    $roam = $env:APPDATA
+    $chromium = @(
+        (Join-Path $local 'Google\Chrome\User Data'),
+        (Join-Path $local 'Microsoft\Edge\User Data'),
+        (Join-Path $local 'BraveSoftware\Brave-Browser\User Data'),
+        (Join-Path $local 'Vivaldi\User Data'),
+        (Join-Path $local 'Chromium\User Data')
+    )
+    foreach ($root in $chromium) {
+        if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+        $browser = Split-Path (Split-Path $root -Parent) -Leaf
+        $profs = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' })
+        foreach ($pr in $profs) {
+            $h = Join-Path $pr.FullName 'History'
+            if (Test-Path -LiteralPath $h) { $files += @{ Browser = $browser; Path = $h } }
+        }
+    }
+    $ff = Join-Path $roam 'Mozilla\Firefox\Profiles'
+    if (Test-Path -LiteralPath $ff) {
+        foreach ($pr in @(Get-ChildItem -LiteralPath $ff -Directory -ErrorAction SilentlyContinue)) {
+            $p = Join-Path $pr.FullName 'places.sqlite'
+            if (Test-Path -LiteralPath $p) { $files += @{ Browser = 'Firefox'; Path = $p } }
+        }
+    }
+    if ($files.Count -eq 0) { Out-Line '  [ i] No browser history files found (no supported browser, or history was deleted)' -Color 'DarkGray'; return }
+    $bad = 0
+    $tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('sagess-' + [Guid]::NewGuid().ToString('N') + '.tmp'))
+    foreach ($bf in $files) {
+        $browser = [string]$bf.Browser; $src = [string]$bf.Path
+        $text = $null
+        try {
+            Copy-Item -LiteralPath $src -Destination $tmp -Force -ErrorAction Stop
+            $bytes = [IO.File]::ReadAllBytes($tmp)
+            $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+        } catch { $text = $null }
+        finally { try { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } catch { } }
+        if ($null -eq $text) { Out-Line ("  [ i] {0}: history file is in use or locked: {1}" -f $browser, $src) -Color 'DarkGray'; continue }
+        $urls = @(Get-PrintableUrls $text)
+        $hits = @()
+        foreach ($u in $urls) { if (Test-NameHits $u) { $hits += $u } }
+        # Downloaded file paths are stored in the same file (Downloads table).
+        $pathHits = @()
+        $n = 0
+        foreach ($m in [regex]::Matches($text, '[A-Za-z]:\\[ -~]{3,180}?\.(?:jar|exe|msi|dll|zip)')) {
+            $n++
+            if ($n -gt 800) { break }
+            if (Test-NameHits $m.Value) { $pathHits += $m.Value }
+        }
+        if ($hits.Count -gt 0 -or $pathHits.Count -gt 0) {
+            $bad++
+            $uniq = @($hits | Select-Object -Unique | Select-Object -First 8 | ForEach-Object { 'Website: ' + (Truncate-Text $_ 120) })
+            $uniq += @($pathHits | Select-Object -Unique | Select-Object -First 6 | ForEach-Object { 'Downloaded: ' + (Truncate-Text $_ 120) })
+            Out-Finding Bad 'Browser history' ("{0}: cheat website or cheat download in history ({1} hit(s))" -f $browser, ($hits.Count + $pathHits.Count)) (($uniq -join "`n") + "`nSource: " + $src)
+        } else {
+            Out-Line ("  [ok] {0}: {1} saved URL(s), no cheat matches" -f $browser, $urls.Count) -Color 'Green'
+        }
+    }
+    if ($bad -eq 0) { Out-Line ("  [ok] {0} browser profile(s) checked, no cheat sites found" -f $files.Count) -Color 'Green' }
+}
+
+function Invoke-NetworkTraceCheck {
+    Out-Section 'Hosts file and DNS cache'
+    $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+    if (Test-Path -LiteralPath $hosts) {
+        $hits = @(); $n = 0
+        try {
+            foreach ($l in @(Get-Content -LiteralPath $hosts -ErrorAction Stop)) {
+                $t = $l.Trim()
+                if (-not $t -or $t.StartsWith('#')) { continue }
+                $n++
+                if (Test-NameHits $t) { $hits += $t }
+            }
+        } catch { }
+        if ($hits.Count -gt 0) { Out-Finding Bad 'Hosts file' ("Hosts file has {0} line(s) with a cheat name" -f $hits.Count) (Join-Cap @($hits | Select-Object -First 8) 140) }
+        else { Out-Line ("  [ok] Hosts file: {0} custom line(s), no cheat names" -f $n) -Color 'Green' }
+    }
+    $dnsHits = @()
+    try {
+        $dc = @(Get-DnsClientCache -ErrorAction Stop)
+        foreach ($e in $dc) {
+            $t = [string]$e.Entry + ' ' + [string]$e.Data
+            if (Test-NameHits $t) { $dnsHits += [string]$e.Entry }
+        }
+    } catch {
+        try {
+            foreach ($l in @(ipconfig /displaydns 2>$null)) {
+                $t = $l.Trim()
+                if ($t -and $t -match '(\.|://)' -and (Test-NameHits $t)) { $dnsHits += $t }
+            }
+        } catch { }
+    }
+    if ($dnsHits.Count -gt 0) { Out-Finding Bad 'DNS cache' ("PC recently looked up a cheat website ({0} name(s))" -f $dnsHits.Count) (Join-Cap @($dnsHits | Select-Object -Unique | Select-Object -First 8) 140) }
+    else { Out-Line '  [ok] DNS cache: no cheat website names' -Color 'Green' }
+}
+
+function Invoke-DefenderExclusionCheck {
+    Out-Section 'Defender exclusions'
+    try { $pref = Get-MpPreference -ErrorAction Stop }
+    catch { Out-Line '  [ i] Could not read Defender exclusions (needs admin, or another antivirus is used)' -Color 'DarkGray'; return }
+    $paths = @(); $procs = @(); $exts = @(); $bad = 0; $denied = $false
+    foreach ($x in @($pref.ExclusionPath)) {
+        if (-not $x) { continue }
+        if ([string]$x -match '(?i)must be an administrator|^N/A') { $denied = $true; continue }
+        $paths += [string]$x
+    }
+    foreach ($x in @($pref.ExclusionProcess)) {
+        if (-not $x) { continue }
+        if ([string]$x -match '(?i)must be an administrator|^N/A') { $denied = $true; continue }
+        $procs += [string]$x
+    }
+    foreach ($x in @($pref.ExclusionExtension)) {
+        if (-not $x) { continue }
+        if ([string]$x -match '(?i)must be an administrator|^N/A') { $denied = $true; continue }
+        $exts += [string]$x
+    }
+    if ($denied) { Out-Line '  [ i] Defender exclusions are hidden without admin (run again with admin to see them)' -Color 'DarkGray' }
+    $all = @($paths + $procs)
+    foreach ($x in $all) {
+        if (Test-NameHits $x) {
+            $bad++
+            Out-Finding Bad 'Defender exclusions' ("Defender is told to ignore a cheat-named path or program: {0}" -f (Truncate-Text $x 90)) $x
+        }
+    }
+    foreach ($x in $exts) {
+        if ($x -match '(?i)^\.(jar|exe|dll|bat|cmd|ps1|vbs|zip)$') {
+            $bad++
+            Out-Finding Warn 'Defender exclusions' ("Defender is told to ignore {0} files" -f $x) 'Cheat files are often excluded from Defender scans.'
+        }
+    }
+    if ($all.Count -gt 0 -and $bad -eq 0) {
+        Out-Finding Warn 'Defender exclusions' ("Defender has {0} path/program exclusion(s)" -f $all.Count) (Join-Cap @($all | Select-Object -First 8) 140)
+    } elseif ($all.Count -eq 0 -and $exts.Count -eq 0 -and -not $denied) {
+        Out-Line '  [ok] Defender: no exclusions' -Color 'Green'
+    }
+}
+
+function Invoke-ArchiveCheck {
+    Out-Section 'Archives in Desktop and Downloads'
+    $dirs = @()
+    $desk = [Environment]::GetFolderPath('Desktop')
+    if ($desk) { $dirs += @{ Name = 'Desktop'; Path = $desk } }
+    $dirs += @{ Name = 'Downloads'; Path = (Join-Path $env:USERPROFILE 'Downloads') }
+    $checked = 0; $found = 0
+    foreach ($d in $dirs) {
+        $dp = [string]$d.Path
+        if (-not $dp -or -not (Test-Path -LiteralPath $dp)) { continue }
+        $archs = @(Get-ChildItem -LiteralPath $dp -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(zip|jar|mrpack)$' -and $_.Length -lt 200MB } | Sort-Object LastWriteTime -Descending | Select-Object -First 12)
+        foreach ($a in $archs) {
+            $checked++
+            $inHits = @()
+            try {
+                $zip = [IO.Compression.ZipFile]::OpenRead($a.FullName)
+                try {
+                    foreach ($e in $zip.Entries) {
+                        if (Test-NameHits $e.FullName) { $inHits += $e.FullName }
+                        if ($inHits.Count -ge 10) { break }
+                    }
+                } finally { $zip.Dispose() }
+            } catch { continue }
+            if ($inHits.Count -gt 0) {
+                $found++
+                Out-Finding Bad 'Archives' ("Archive in {0} holds cheat file names: {1}" -f $d.Name, $a.Name) ((Join-Cap @($inHits | Select-Object -Unique) 130) + "`n" + $a.FullName)
+            }
+        }
+    }
+    if ($found -eq 0) { Out-Line ("  [ok] {0} archive(s) checked (zip / jar / mrpack), no cheat file names inside" -f $checked) -Color 'Green' }
+}
+
+function Invoke-WmiPersistenceCheck {
+    Out-Section 'WMI event subscriptions (hidden auto-start)'
+    $n = 0
+    try {
+        $filters = @(Get-CimInstance -Namespace 'root/subscription' -ClassName '__EventFilter' -ErrorAction Stop)
+        foreach ($f in $filters) {
+            $n++
+            if ($n -le 6) { Out-Line ("    Filter: {0} -> {1}" -f [string]$f.Name, (Truncate-Text ([string]$f.Query) 90)) -Color 'DarkGray' }
+        }
+        $consumers = @()
+        try { $consumers += @(Get-CimInstance -Namespace 'root/subscription' -ClassName 'CommandLineEventConsumer' -ErrorAction Stop) } catch { }
+        try { $consumers += @(Get-CimInstance -Namespace 'root/subscription' -ClassName 'ActiveScriptEventConsumer' -ErrorAction Stop) } catch { }
+        foreach ($c in $consumers) {
+            $n++
+            $cmd = [string]$c.CommandLineTemplate
+            if (-not $cmd) { $cmd = [string]$c.ScriptText }
+            Out-Finding Warn 'WMI' ("Hidden WMI auto-start program: {0}" -f [string]$c.Name) ("Command: " + (Truncate-Text $cmd 140))
+        }
+    } catch { }
+    if ($n -eq 0) { Out-Line '  [ok] No WMI event subscriptions found' -Color 'Green' }
 }
 
 # --------------------------------------------------- processes and Java ----
@@ -2445,6 +2732,12 @@ if (-not $ModsOnly) {
     Invoke-RecycleBinCheck
     Invoke-HistoryCheck
     Invoke-UserFolderCheck
+    Invoke-ExecutionTrailCheck
+    Invoke-BrowserHistoryCheck
+    Invoke-NetworkTraceCheck
+    Invoke-DefenderExclusionCheck
+    Invoke-ArchiveCheck
+    Invoke-WmiPersistenceCheck
     Invoke-ProcessChecks
 }
 
