@@ -1,0 +1,57 @@
+# SageSS - Minecraft screen share analyzer
+
+One PowerShell script that staff run on a player's PC during a screen share.
+It is read-only. It does not change, delete or upload anything.
+
+## What it checks
+
+**System**
+- Boot time, clock vs internet time, drives
+- Services (event log, task scheduler, prefetch, defender, firewall, ...)
+- Registry: prefetch off, CMD blocked, Defender off, Winlogon changed, ...
+- Startup entries and non-Microsoft scheduled tasks
+- Event log: logs cleared (104 / 1102), USN journal deleted (3079), time changed (4616), boots, devices
+- Windows Defender detections
+- Prefetch: hidden / read-only / duplicate files, cheat-named programs
+- Recycle Bin: recovers original file names and delete times from `$I` files
+- PowerShell history: flags delete / clear / download / cheat commands
+- Recent files, Desktop, Downloads, Documents, Temp
+- Running processes and Java: `-javaagent`, `-agentpath`, `-noverify`, `--gameDir`, `--version`
+
+**Minecraft**
+- Finds every install: official, Prism, MultiMC, Modrinth App, CurseForge, profile gameDirs, running game
+- Cheat client folders, cheat config names, cheat keywords in `latest.log` / `debug.log`
+- `versions`: cheat client versions, non-standard `mainClass`, version jars compared with the official Mojang client hash (real vanilla jars are skipped)
+- Mods: SHA-1 lookup on Modrinth and Megabase, SHA-512 forgery check, deep scan of each unknown jar:
+  - cheat client names and 150+ cheat module names (case and fullwidth Unicode proof, e.g. `ＡｕｔｏＴｏｔｅｍ`)
+  - injection signs: `Runtime.exec`, `ProcessBuilder`, HTTP download, HTTP POST exfil, Discord webhooks, JVM attach API, Base64 + `defineClass`, native libs, Windows command strings
+  - obfuscation stats: numeric / unicode / fullwidth / kana / single-letter / gibberish names, `a/b/c` packages, known cheat obfuscators
+  - fake mod identity, nested jars, download source (Zone.Identifier)
+- A plain text report is saved to the Desktop at the end
+
+## Usage
+
+**Run it from Command Prompt (`cmd.exe`) only.** If the tool is started from a PowerShell window or another host, it stops and shows a message.
+
+Put `SageSS.ps1` in a public GitHub repo. Then staff open Command Prompt and paste this one line:
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Expression (Invoke-RestMethod 'https://raw.githubusercontent.com/USER/REPO/main/sage-ss/SageSS.ps1')"
+```
+
+Change `USER/REPO` in the URL. Also set `$script:SelfUrl` near the top of the script to the same URL. When the tool needs admin rights, it opens a new Command Prompt window and runs itself there.
+
+Local use (type this in Command Prompt):
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -File sage-ss\SageSS.ps1
+```
+
+Switches: `-ModsOnly`, `-SystemOnly`, `-NoReport`, `-NoElevate`, `-NoPause`, `-ModsPath "D:\mc\mods"`, `-ReportPath "C:\out.txt"`.
+
+## Notes
+
+- Needs Windows PowerShell 5.1 or PowerShell 7.
+- Admin gives more checks (Security log, Prefetch). The script asks for admin itself.
+- Internet is used only to read Modrinth / Megabase hashes and to compare the clock.
+- The result is evidence, not proof. Check every flagged item by hand.

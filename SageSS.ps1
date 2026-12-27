@@ -1,0 +1,2116 @@
+﻿<#
+    SageSS - Minecraft screen share analyzer
+    Read-only scan of a Windows PC: system tampering checks, Minecraft installs,
+    mod JAR analysis, version JAR analysis, running Java checks.
+    Works with Windows PowerShell 5.1 and PowerShell 7.
+#>
+param(
+    [switch]$ModsOnly,
+    [switch]$SystemOnly,
+    [switch]$NoReport,
+    [switch]$NoElevate,
+    [switch]$NoPause,
+    [string]$ModsPath = '',
+    [string]$ReportPath = ''
+)
+
+$script:Version = '1.0.0'
+$script:SelfUrl = 'https://raw.githubusercontent.com/USER/REPO/main/sage-ss/SageSS.ps1'
+$script:UserAgent = "SageSS/$($script:Version) (Minecraft screenshare analyzer)"
+
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+$ProgressPreference = 'SilentlyContinue'
+
+try { Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue } catch { }
+try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue } catch { }
+
+# ---------------------------------------------------------------- output ---
+$script:Report = [System.Collections.Generic.List[string]]::new()
+$script:Findings = [System.Collections.Generic.List[object]]::new()
+$script:Stats = @{ Bad = 0; Warn = 0; Info = 0; Ok = 0 }
+
+function Add-ReportLine {
+    param([string]$Line = '')
+    [void]$script:Report.Add($Line)
+}
+
+function Out-Line {
+    param([Parameter(Position = 0)][string]$Text = '', [ConsoleColor]$Color = [ConsoleColor]::Gray)
+    Write-Host $Text -ForegroundColor $Color
+    Add-ReportLine $Text
+}
+
+function Add-Finding {
+    param(
+        [ValidateSet('Bad', 'Warn', 'Info', 'Ok')][string]$Severity,
+        [string]$Area,
+        [string]$Title,
+        [string]$Detail = ''
+    )
+    $script:Findings.Add([PSCustomObject]@{ Severity = $Severity; Area = $Area; Title = $Title; Detail = $Detail })
+    $script:Stats[$Severity]++
+}
+
+function Out-Finding {
+    param(
+        [Parameter(Mandatory)][ValidateSet('Bad', 'Warn', 'Info', 'Ok')][string]$Severity,
+        [Parameter(Mandatory)][string]$Area,
+        [Parameter(Mandatory)][string]$Title,
+        [string]$Detail = ''
+    )
+    Add-Finding -Severity $Severity -Area $Area -Title $Title -Detail $Detail
+    $tag = switch ($Severity) { 'Bad' { '[!!]' } 'Warn' { '[! ]' } 'Info' { '[ i]' } 'Ok' { '[ok]' } }
+    $color = switch ($Severity) { 'Bad' { 'Red' } 'Warn' { 'Yellow' } 'Info' { 'DarkCyan' } 'Ok' { 'Green' } }
+    Out-Line ("  {0} {1}" -f $tag, $Title) -Color $color
+    if ($Detail) {
+        foreach ($l in ($Detail -split "`r?`n")) {
+            Out-Line ("       {0}" -f $l) -Color 'DarkGray'
+        }
+    }
+}
+
+function Out-Section {
+    param([string]$Title)
+    Out-Line ''
+    Out-Line ('-' * 78) -Color 'DarkCyan'
+    Out-Line ("  {0}" -f $Title.ToUpper()) -Color 'Cyan'
+    Out-Line ('-' * 78) -Color 'DarkCyan'
+}
+
+function Test-ProgressVisible {
+    try { return (-not [Console]::IsOutputRedirected) } catch { return $true }
+}
+
+function Write-DebugMark {
+    param([string]$Text)
+    if ($env:SAGESS_DEBUG) { Write-Host ("[debug {0}] {1}" -f (Get-Date).ToString('HH:mm:ss'), $Text) -ForegroundColor DarkGray }
+}
+
+function Write-ProgressLine {
+    param([string]$Text)
+    if ($env:SAGESS_DEBUG) { Write-Host ("[debug {0}] {1}" -f (Get-Date).ToString('HH:mm:ss'), $Text) -ForegroundColor DarkGray }
+    if (-not (Test-ProgressVisible)) { return }
+    $s = '  ' + $Text
+    if ($s.Length -gt 106) { $s = $s.Substring(0, 106) }
+    Write-Host ("`r" + $s.PadRight(110)) -NoNewline -ForegroundColor DarkGray
+}
+
+function Clear-ProgressLine {
+    if (-not (Test-ProgressVisible)) { return }
+    Write-Host ("`r" + (' ' * 110) + "`r") -NoNewline
+}
+
+# --------------------------------------------------------------- helpers ---
+function Truncate-Text {
+    param([string]$Text, [int]$Max = 70)
+    if (-not $Text) { return '' }
+    if ($Text.Length -le $Max) { return $Text }
+    return $Text.Substring(0, $Max - 3) + '...'
+}
+
+function Format-Size {
+    param([double]$Bytes = 0)
+    if ($Bytes -ge 1MB) { return ('{0:0.0} MB' -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ('{0:0.0} KB' -f ($Bytes / 1KB)) }
+    return ('{0} B' -f [int64]$Bytes)
+}
+
+function Join-Cap {
+    param([string[]]$Items, [int]$MaxChars = 90)
+    if (-not $Items -or $Items.Count -eq 0) { return '' }
+    $out = ''
+    $used = 0
+    foreach ($it in $Items) {
+        if (-not $it) { continue }
+        if ($out.Length -eq 0) { $cand = $it } else { $cand = $out + ', ' + $it }
+        if ($cand.Length -gt $MaxChars) {
+            if ($out.Length -eq 0) { return (Truncate-Text $it $MaxChars) }
+            return $out + ', ...'
+        }
+        $out = $cand
+        $used++
+    }
+    return $out
+}
+
+function Test-Admin {
+    try {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        return ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { return $false }
+}
+
+# The tool is made to run from Command Prompt. This checks that the parent
+# process is cmd.exe. If the check cannot run, it does not block.
+function Test-StartedFromCmd {
+    try {
+        $me = Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction Stop
+        if (-not $me) { return $true }
+        $parent = Get-CimInstance Win32_Process -Filter ("ProcessId = " + [int]$me.ParentProcessId) -ErrorAction Stop
+        if (-not $parent -or -not $parent.Name) { return $true }
+        return ($parent.Name.ToLowerInvariant() -eq 'cmd.exe')
+    } catch { return $true }
+}
+
+function Get-RegValue {
+    param([string]$Path, [string]$Name)
+    try {
+        $p = Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop
+        return $p.$Name
+    } catch { return $null }
+}
+
+function Get-FileHashes {
+    param([string]$Path)
+    $res = [PSCustomObject]@{ Sha1 = $null; Sha512 = $null; Size = [int64]0 }
+    try {
+        $sha1 = [Security.Cryptography.SHA1]::Create()
+        $sha512 = [Security.Cryptography.SHA512]::Create()
+        $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+        try {
+            $res.Size = $fs.Length
+            $buf = New-Object byte[] 1048576
+            while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+                [void]$sha1.TransformBlock($buf, 0, $n, $buf, 0)
+                [void]$sha512.TransformBlock($buf, 0, $n, $buf, 0)
+            }
+            [void]$sha1.TransformFinalBlock($buf, 0, 0)
+            [void]$sha512.TransformFinalBlock($buf, 0, 0)
+            $res.Sha1 = ([BitConverter]::ToString($sha1.Hash) -replace '-', '').ToLowerInvariant()
+            $res.Sha512 = ([BitConverter]::ToString($sha512.Hash) -replace '-', '').ToLowerInvariant()
+        } finally {
+            $fs.Dispose(); $sha1.Dispose(); $sha512.Dispose()
+        }
+    } catch { }
+    return $res
+}
+
+# -------------------------------------------------------- cheat data -----
+# Distinctive cheat client names. They are matched as substrings in file names,
+# folder names, logs, JAR content and Modrinth project names.
+$script:CheatClients = @(
+    'Wurst', 'WurstClient',
+    'Meteor Client', 'MeteorClient',
+    'Impact Client', 'ImpactClient',
+    'Aristois', 'BleachHack', 'RusherHack',
+    'Future Client', 'FutureClient',
+    'LiquidBounce', 'Seppuku', 'SalHack',
+    'Inertia Client', 'InertiaClient',
+    'Novoline', 'Astolfo', 'Tenacity', 'Gamesense',
+    'Vape Client', 'VapeClient', 'VapeV4', 'Vape Lite', 'VapeLite', 'vape.gg',
+    'Entropy Client', 'EntropyClient', 'Opal Client', 'OpalClient',
+    'RavenB', 'KAMI Blue', 'KamiBlue', 'SkillClient', 'Wolfram',
+    'PandoraClient', 'Hellion', 'GambleClient', 'KryptonClient',
+    'Chainlibs', 'dev.krypton', 'skid.krypton', 'org.chainlibs',
+    'Virel', 'Dqrkis', 'Lvstrng', 'Catlean',
+    'WalksyCrystalOptimizer', 'XenClient', 'FluxClient', 'PyroClient',
+    'DoomsdayClient', 'PrestigeClient'
+)
+
+# Cheat module names. Short names (under 6 characters) are matched only as whole
+# words so that random bytes in class files do not create false matches.
+$script:CheatModules = @(
+    'AimAssist', 'AimBot', 'AimLock', 'SilentAim', 'TriggerBot', 'AutoClicker',
+    'AutoCrystal', 'AutoHitCrystal', 'CrystalAura', 'CrystalOptimizer',
+    'AutoAnchor', 'AnchorAura', 'AnchorMacro', 'AnchorTweaks', 'DoubleAnchor',
+    'SafeAnchor', 'AirAnchor', 'AnchorFill',
+    'AutoTotem', 'InventoryTotem', 'HoverTotem', 'LegitTotem', 'OffhandTotem',
+    'AutoArmor', 'AutoPot', 'AutoPotRefill', 'AutoDoubleHand',
+    'AutoMace', 'MaceSwap', 'SpearSwap', 'ShieldDisabler', 'ShieldBreaker',
+    'AxeSpam', 'WebMacro', 'AutoWeb', 'AntiWeb', 'SelfDestruct', 'AuthBypass',
+    'KillAura', 'ClickAura', 'MultiAura', 'ForceField', 'LegitAura',
+    'BedAura', 'AutoBed', 'BowAimbot', 'AutoBow', 'BowSpam',
+    'AutoCrit', 'Criticals', 'AlwaysCrit', 'CritBypass',
+    'ReachHack', 'ExtendReach', 'HitboxExpand', 'LagReach',
+    'AntiKnockback', 'NoKnockback', 'VelocitySpoof', 'GrimVelocity',
+    'GrimBypass', 'VulcanBypass', 'MatrixBypass',
+    'AutoWeapon', 'AutoSword', 'AutoCity', 'Burrow', 'SelfTrap', 'HoleFiller',
+    'AntiSurround', 'AntiBurrow', 'WTap', 'SprintReset', 'TargetStrafe',
+    'AutoGap', 'AutoPearl', 'AutoEat', 'AutoMine', 'AutoHeal', 'AutoTPA',
+    'AutoNethPot', 'AutoDtap', 'KeyPearl',
+    'FastPlace', 'FastBreak', 'FastXP', 'InstantBreak', 'Nuker', 'GhostHand',
+    'NoSwing', 'PlaceAssist', 'AirPlace', 'AutoPlace', 'InstantPlace',
+    'PlayerESP', 'ChestESP', 'StorageESP', 'OreESP', 'BlockESP', 'Tracers',
+    'NameTagsHack', 'XRayHack', 'XRay', 'OreFinder', 'CaveFinder', 'NewChunks',
+    'ChunkBorders', 'TunnelFinder', 'BaseFinder', 'TargetHUD',
+    'DoubleClicker', 'JitterClick', 'ButterflyClick', 'CPSBoost',
+    'ChestStealer', 'InvManager', 'AutoSprint', 'AntiAFK', 'AutoRespawn',
+    'PopSwitch', 'FakeLag', 'PingSpoof', 'FakePing', 'FakeLatency',
+    'SpoofRotation', 'PositionSpoof', 'GameSpeed', 'SpeedTimer',
+    'FakeInv', 'FakePunch', 'Scaffold', 'Backtrack',
+    'FlyHack', 'PacketFly', 'BoatFly', 'AirJump', 'NoFall'
+)
+
+# Exact folder names inside a .minecraft folder (lower case).
+$script:CheatClientFolders = @(
+    'wurst', 'meteor-client', 'meteor', 'impact', 'aristois', 'bleachhack',
+    'future', 'rusherhack', 'lambda', 'kami', 'pyro', 'seppuku', 'inertia',
+    'konas', 'sugoi', 'huzuni', 'flux', 'sigma', 'astolfo', 'novoline',
+    'tenacity', 'gamesense', 'vape', 'entropy', 'raven', 'skillclient',
+    'wolfram', 'xen', 'pandora', 'hellion', 'gambleclient', 'chainlibs'
+)
+$script:BotFolders = @('baritone')
+
+# Known cheat-related obfuscators (token lists, lower case).
+$script:Obfuscators = [ordered]@{
+    'Skidfuscator'   = @('skidfuscator')
+    'Paramorphism'   = @('paramorphism')
+    'Radon'          = @('itzsomebody/radon', 'radon obfuscator')
+    'Caesium'        = @('sim0n/caesium', 'caesium obfuscator')
+    'Bozar'          = @('vimasig/bozar', 'bozar obfuscator', 'com/bozar')
+    'Branchlock'     = @('branchlock')
+    'Binscure'       = @('binscure')
+    'SuperBlaubeere' = @('superblaubeere')
+    'QProtect'       = @('qprotect')
+    'Zelix'          = @('zelixklassmaster', 'zkmflow', 'com/zelix')
+    'Stringer'       = @('stringerjavaobfuscator', 'com/licel/stringer')
+    'JNIC'           = @('jnic.obf', 'jnic-obfuscator')
+    'Scuti'          = @('scutiobf', 'scuti.obf')
+    'Smoke'          = @('smokeobf', 'smoke.obf')
+    'Allatori'       = @('allatori')
+}
+
+# Mod ids that real, well-known mods use. Claiming one of these while carrying
+# dangerous code is a strong sign of a fake mod.
+$script:LegitModIds = @(
+    'vmp', 'vmp-fabric', 'lithium', 'sodium', 'iris', 'fabric-api', 'modmenu',
+    'ferrite-core', 'lazydfu', 'starlight', 'entityculling', 'memoryleakfix',
+    'krypton', 'c2me-fabric', 'smoothboot', 'smoothboot-fabric',
+    'immediatelyfast', 'noisium', 'threadtweak', 'indium', 'sodium-extra',
+    'jei', 'rei', 'emi', 'appleskin', 'jade', 'wthit', 'cloth-config',
+    'cloth-config2', 'architectury', 'creativecore', 'mouse-tweaks',
+    'betterf3', 'dynamic-fps', 'ferritecore'
+)
+
+$script:SourceSites = @{
+    'mediafire.com' = 'MediaFire'; 'discord.com' = 'Discord'; 'discordapp.com' = 'Discord'
+    'discordapp.net' = 'Discord'; 'discord.gg' = 'Discord'; 'dropbox.com' = 'Dropbox'
+    'dropboxusercontent.com' = 'Dropbox'; 'drive.google.com' = 'Google Drive'
+    'drive.usercontent.google.com' = 'Google Drive'; 'docs.google.com' = 'Google Drive'
+    'mega.nz' = 'MEGA'; 'mega.co.nz' = 'MEGA'; 'mega.io' = 'MEGA'
+    'github.com' = 'GitHub'; 'githubusercontent.com' = 'GitHub'; 'gitlab.com' = 'GitLab'
+    'modrinth.com' = 'Modrinth'; 'curseforge.com' = 'CurseForge'; 'forgecdn.net' = 'CurseForge'
+    'planetminecraft.com' = 'Planet Minecraft'; 'sourceforge.net' = 'SourceForge'
+    'gofile.io' = 'GoFile'; 'pixeldrain.com' = 'Pixeldrain'; 'catbox.moe' = 'Catbox'
+    'workupload.com' = 'Workupload'; 'sendspace.com' = 'Sendspace'
+    'transfer.sh' = 'transfer.sh'; 'file.io' = 'file.io'; '1drv.ms' = 'OneDrive'
+    'onedrive.live.com' = 'OneDrive'; 'sharepoint.com' = 'OneDrive'
+    'telegram.org' = 'Telegram'; 'telegram.me' = 'Telegram'; 't.me' = 'Telegram'
+    'youtube.com' = 'YouTube'; 'youtu.be' = 'YouTube'; 'reddit.com' = 'Reddit'
+    'archive.org' = 'Internet Archive'
+}
+
+$script:AllKeys = @($script:CheatClients + $script:CheatModules | Select-Object -Unique)
+$script:ClientSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($c in $script:CheatClients) { [void]$script:ClientSet.Add($c) }
+$script:CanonAll = @{}
+foreach ($k in $script:AllKeys) {
+    $lk = $k.ToLowerInvariant()
+    if (-not $script:CanonAll.ContainsKey($lk)) { $script:CanonAll[$lk] = $k }
+}
+
+$script:Matcher = $null
+$script:KeyCanon = @()
+
+function Initialize-Matcher {
+    if ($script:Matcher) { return }
+    $src = @'
+using System;
+using System.Collections.Generic;
+
+public class SageMatcher {
+    private class Node {
+        public Dictionary<char, int> Next = new Dictionary<char, int>();
+        public int Fail = 0;
+        public int OutLink = 0;
+        public int PatternId = -1;
+        public bool Boundary = false;
+    }
+    private List<Node> nodes = new List<Node>();
+    private string[] patterns;
+    private bool ready = false;
+
+    public SageMatcher(string[] longKeys, string[] shortKeys) {
+        nodes.Add(new Node());
+        int n = longKeys.Length + shortKeys.Length;
+        patterns = new string[n];
+        int id = 0;
+        for (int i = 0; i < longKeys.Length; i++) { AddPattern(longKeys[i], false, id++); }
+        for (int i = 0; i < shortKeys.Length; i++) { AddPattern(shortKeys[i], true, id++); }
+        Build();
+        ready = true;
+    }
+
+    private void AddPattern(string p, bool needBoundary, int id) {
+        if (string.IsNullOrEmpty(p)) { return; }
+        p = p.ToLowerInvariant();
+        patterns[id] = p;
+        int cur = 0;
+        foreach (char ch in p) {
+            int nxt;
+            if (!nodes[cur].Next.TryGetValue(ch, out nxt)) {
+                nxt = nodes.Count;
+                nodes.Add(new Node());
+                nodes[cur].Next[ch] = nxt;
+            }
+            cur = nxt;
+        }
+        nodes[cur].PatternId = id;
+        nodes[cur].Boundary = needBoundary;
+    }
+
+    private void Build() {
+        Queue<int> q = new Queue<int>();
+        foreach (var kv in nodes[0].Next) {
+            nodes[kv.Value].Fail = 0;
+            nodes[kv.Value].OutLink = 0;
+            q.Enqueue(kv.Value);
+        }
+        while (q.Count > 0) {
+            int v = q.Dequeue();
+            foreach (var kv in nodes[v].Next) {
+                char ch = kv.Key;
+                int u = kv.Value;
+                int f = nodes[v].Fail;
+                while (f != 0 && !nodes[f].Next.ContainsKey(ch)) { f = nodes[f].Fail; }
+                if (nodes[f].Next.ContainsKey(ch)) { nodes[u].Fail = nodes[f].Next[ch]; } else { nodes[u].Fail = 0; }
+                int fn = nodes[u].Fail;
+                nodes[u].OutLink = nodes[fn].PatternId >= 0 ? fn : nodes[fn].OutLink;
+                q.Enqueue(u);
+            }
+        }
+    }
+
+    private static bool IsWordChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    }
+
+    private void Run(string text, bool longOnly, HashSet<int> matched) {
+        if (string.IsNullOrEmpty(text)) { return; }
+        int state = 0;
+        int len = text.Length;
+        for (int i = 0; i < len; i++) {
+            char c = char.ToLowerInvariant(text[i]);
+            while (state != 0 && !nodes[state].Next.ContainsKey(c)) { state = nodes[state].Fail; }
+            int nxt;
+            if (nodes[state].Next.TryGetValue(c, out nxt)) { state = nxt; } else { state = 0; }
+            if (state == 0) { continue; }
+            int outNode = state;
+            while (outNode != 0) {
+                int pid = nodes[outNode].PatternId;
+                if (pid >= 0) {
+                    if (!(longOnly && nodes[outNode].Boundary)) {
+                        int start = i - patterns[pid].Length + 1;
+                        bool ok = true;
+                        if (nodes[outNode].Boundary) {
+                            if (start > 0 && IsWordChar(text[start - 1])) { ok = false; }
+                            if (ok && i + 1 < len && IsWordChar(text[i + 1])) { ok = false; }
+                        }
+                        if (ok) { matched.Add(pid); }
+                    }
+                }
+                outNode = nodes[outNode].OutLink;
+            }
+        }
+    }
+
+    public int[] Scan(string text, string squashed) {
+        if (!ready) { return new int[0]; }
+        HashSet<int> matched = new HashSet<int>();
+        Run(text, false, matched);
+        if (!string.IsNullOrEmpty(squashed)) { Run(squashed, true, matched); }
+        int[] r = new int[matched.Count];
+        matched.CopyTo(r);
+        return r;
+    }
+}
+'@
+    if (-not ('SageMatcher' -as [type])) {
+        Add-Type -TypeDefinition $src -Language CSharp
+    }
+    $longKeys = @($script:AllKeys | Where-Object { $_.Length -ge 6 })
+    $shortKeys = @($script:AllKeys | Where-Object { $_.Length -lt 6 })
+    $canon = [System.Collections.Generic.List[string]]::new()
+    foreach ($k in $longKeys) { $canon.Add((Resolve-Canon $k.ToLowerInvariant())) }
+    foreach ($k in $shortKeys) { $canon.Add((Resolve-Canon $k.ToLowerInvariant())) }
+    $script:KeyCanon = $canon.ToArray()
+    $longLower = [string[]]@($longKeys | ForEach-Object { $_.ToLowerInvariant() })
+    $shortLower = [string[]]@($shortKeys | ForEach-Object { $_.ToLowerInvariant() })
+    $script:Matcher = [SageMatcher]::new($longLower, $shortLower)
+}
+
+function Resolve-Canon {
+    param([string]$Word)
+    $k = $Word.ToLowerInvariant()
+    if ($script:CanonAll.ContainsKey($k)) { return $script:CanonAll[$k] }
+    return $Word
+}
+
+# Returns every unique cheat client / cheat module keyword found in a text.
+# Long keys match as substrings, also after removing spaces, '_', '-', '.'.
+# Short keys match only as whole words.
+function Get-AllHits {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return @() }
+    Initialize-Matcher
+    $sq = [regex]::Replace($Text, '[\s_\-\.]', '')
+    if ($sq.Length -eq $Text.Length) { $sq = $null }
+    $ids = $script:Matcher.Scan($Text, $sq)
+    if ($null -eq $ids -or $ids.Length -eq 0) { return @() }
+    $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($id in $ids) { [void]$set.Add($script:KeyCanon[$id]) }
+    return @($set)
+}
+
+function Test-NameHits {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    return (@(Get-AllHits $Text).Count -gt 0)
+}
+
+# NFKC turns fullwidth letters (Ａｕｔｏ) into normal ASCII. Zero-width characters go away.
+function ConvertTo-ScanText {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    if ([regex]::IsMatch($Text, '[^\x00-\x7E]')) {
+        try { $Text = $Text.Normalize([Text.NormalizationForm]::FormKC) } catch { }
+        $Text = [regex]::Replace($Text, '[\u200B-\u200D\u2060\uFEFF\u00AD]', '')
+    }
+    return $Text
+}
+
+function Get-DownloadSource {
+    param([string]$Path)
+    try {
+        $z = Get-Content -LiteralPath $Path -Stream Zone.Identifier -Raw -ErrorAction Stop
+        if (-not $z) { return $null }
+        $hostName = $null
+        if ($z -match '(?m)^HostUrl=(.+)$') {
+            try { $hostName = ([Uri]$matches[1].Trim()).Host } catch { }
+        }
+        if (-not $hostName -and $z -match '(?m)^ReferrerUrl=(.+)$') {
+            try { $hostName = ([Uri]$matches[1].Trim()).Host } catch { }
+        }
+        if (-not $hostName) { return 'Internet (URL not saved)' }
+        $hostName = $hostName -replace '^www\.', ''
+        foreach ($k in $script:SourceSites.Keys) {
+            if ($hostName -eq $k -or $hostName.EndsWith('.' + $k)) { return $script:SourceSites[$k] }
+        }
+        return $hostName
+    } catch { return $null }
+}
+
+function Get-ZipEntryText {
+    param($Archive, [string]$Name, [int]$MaxBytes = 262144)
+    try {
+        $e = $Archive.GetEntry($Name)
+        if (-not $e) { return $null }
+        if ($e.Length -gt $MaxBytes) { return $null }
+        $s = $e.Open()
+        $ms = New-Object IO.MemoryStream
+        try {
+            $s.CopyTo($ms)
+            return [Text.Encoding]::UTF8.GetString($ms.ToArray())
+        } finally { $s.Dispose(); $ms.Dispose() }
+    } catch { return $null }
+}
+
+# -------------------------------------------------------- system checks ---
+function Invoke-SystemInfo {
+    Out-Section 'System information'
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $boot = $os.LastBootUpTime
+        $up = (Get-Date) - $boot
+        Out-Line ("  Computer : {0}   User: {1}" -f $env:COMPUTERNAME, "$env:USERDOMAIN\$env:USERNAME") -Color 'White'
+        Out-Line ("  Windows  : {0} (build {1})" -f $os.Caption, $os.BuildNumber) -Color 'White'
+        Out-Line ("  Booted   : {0}  (uptime {1}d {2:D2}:{3:D2}:{4:D2})" -f $boot.ToString('yyyy-MM-dd HH:mm:ss'), $up.Days, $up.Hours, $up.Minutes, $up.Seconds) -Color 'White'
+        if ($up.TotalMinutes -lt 10) {
+            Out-Finding Warn 'System' ("Computer restarted {0} minute(s) ago" -f [int]$up.TotalMinutes) 'A restart right before a screen share removes RAM evidence. Ask why it was restarted.'
+        }
+    } catch { Out-Finding Info 'System' 'Could not read boot time' $_.Exception.Message }
+
+    try {
+        $now = Get-Date
+        Out-Line ("  Local    : {0}  ({1})" -f $now.ToString('yyyy-MM-dd HH:mm:ss'), [TimeZoneInfo]::Local.Id) -Color 'White'
+        $skew = $null
+        foreach ($u in @('https://api.modrinth.com/', 'https://www.microsoft.com/')) {
+            try {
+                $req = [Net.HttpWebRequest]::Create($u)
+                $req.Method = 'HEAD'
+                $req.Timeout = 5000
+                $req.UserAgent = 'Mozilla/5.0'
+                $resp = $req.GetResponse()
+                $d = $resp.Headers['Date']
+                $resp.Close()
+                if ($d) {
+                    $skew = [Math]::Abs(((Get-Date).ToUniversalTime() - [DateTime]::Parse($d).ToUniversalTime()).TotalSeconds)
+                    break
+                }
+            } catch { }
+        }
+        if ($null -ne $skew) {
+            if ($skew -gt 120) {
+                Out-Finding Warn 'System' ("System clock is off by {0:N0} seconds from internet time" -f $skew) 'A wrong clock makes event log times hard to trust.'
+            } else {
+                Out-Line ("  Clock    : OK ({0:N0}s from internet time)" -f $skew) -Color 'DarkGray'
+                Add-Finding Ok 'System' 'System clock matches internet time'
+            }
+        } else {
+            Out-Line '  Clock    : could not compare with internet time' -Color 'DarkGray'
+        }
+    } catch { }
+
+    try {
+        $drives = @(Get-CimInstance Win32_LogicalDisk -ErrorAction Stop | Where-Object { $_.DriveType -ne 5 })
+        foreach ($d in $drives) {
+            $free = if ($d.FreeSpace) { Format-Size ([double]$d.FreeSpace) } else { '?' }
+            $size = if ($d.Size) { Format-Size ([double]$d.Size) } else { '?' }
+            Out-Line ("  Drive {0}  {1}  {2} free of {3}" -f $d.DeviceID, $d.FileSystem, $free, $size) -Color 'DarkGray'
+        }
+    } catch { }
+}
+
+function Invoke-ServiceChecks {
+    Out-Section 'Services'
+    $checks = @(
+        @{ Name = 'EventLog';  Label = 'Windows Event Log' },
+        @{ Name = 'Schedule';  Label = 'Task Scheduler' },
+        @{ Name = 'SysMain';   Label = 'SysMain (prefetch)' },
+        @{ Name = 'WSearch';   Label = 'Windows Search' },
+        @{ Name = 'Bam';       Label = 'Background Activity Moderator' },
+        @{ Name = 'DPS';       Label = 'Diagnostic Policy Service' },
+        @{ Name = 'Appinfo';   Label = 'Application Information (UAC)' },
+        @{ Name = 'WinDefend'; Label = 'Windows Defender' },
+        @{ Name = 'MpsSvc';    Label = 'Windows Firewall' },
+        @{ Name = 'wscsvc';    Label = 'Security Center' },
+        @{ Name = 'PcaSvc';    Label = 'Program Compatibility Assistant' }
+    )
+    foreach ($s in $checks) {
+        $svc = Get-Service -Name $s.Name -ErrorAction SilentlyContinue
+        if (-not $svc) {
+            Out-Line ("  [ -] {0,-36} not found" -f $s.Label) -Color 'DarkGray'
+            continue
+        }
+        if ($svc.Status -eq 'Running') {
+            Out-Line ("  [ok] {0,-36} Running" -f $s.Label) -Color 'Green'
+        } elseif ($s.Name -in @('WinDefend', 'wscsvc', 'MpsSvc')) {
+            Out-Finding Warn 'Services' ("{0} is {1}" -f $s.Label, $svc.Status) 'Security services that are off can let cheats stay on disk. Check StartType.'
+        } else {
+            Out-Finding Warn 'Services' ("{0} is {1}" -f $s.Label, $svc.Status) 'Stopped evidence services can hide activity. Review StartType.'
+        }
+    }
+    try {
+        foreach ($n in @('EventLog', 'Schedule', 'SysMain', 'WSearch')) {
+            $w = Get-CimInstance Win32_Service -Filter "Name='$n'" -ErrorAction SilentlyContinue
+            if ($w -and $w.StartMode -ne 'Auto') {
+                Out-Finding Warn 'Services' ("Service {0} start mode is {1} (default: Auto)" -f $n, $w.StartMode) 'A changed start mode can be tampering.'
+            }
+        }
+    } catch { }
+}
+
+function Invoke-RegistryChecks {
+    Out-Section 'Registry and Defender settings'
+    $v = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' 'EnablePrefetcher'
+    if ($null -eq $v) { Out-Line '  [ i] Prefetch setting: default' -Color 'DarkGray' }
+    elseif ([int]$v -eq 0) { Out-Finding Warn 'Registry' 'Prefetch is disabled (EnablePrefetcher = 0)' 'Prefetch keeps evidence of programs that ran. Turning it off hides that.' }
+    else { Out-Line ("  [ok] Prefetch: enabled (EnablePrefetcher = {0})" -f $v) -Color 'Green' }
+
+    $v = Get-RegValue 'HKCU:\Software\Policies\Microsoft\Windows\System' 'DisableCMD'
+    if ($v -and [int]$v -eq 1) { Out-Finding Warn 'Registry' 'Command Prompt is blocked by policy (DisableCMD = 1)' 'This hides command prompt history from a screen share.' }
+    else { Out-Line '  [ok] Command Prompt: available' -Color 'Green' }
+
+    $v = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'EnableActivityFeed'
+    if ($null -ne $v -and [int]$v -eq 0) { Out-Line '  [ i] Timeline (Activity Feed) is disabled' -Color 'DarkGray' }
+    else { Out-Line '  [ok] Timeline (Activity Feed): on' -Color 'Green' }
+
+    $v = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' 'EnableScriptBlockLogging'
+    if ($null -ne $v -and [int]$v -eq 1) { Out-Line '  [ok] PowerShell ScriptBlock logging: on' -Color 'Green' }
+    else { Out-Line '  [ i] PowerShell ScriptBlock logging: off (normal default)' -Color 'DarkGray' }
+
+    $v = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' 'DisableAntiSpyware'
+    if ($v -and [int]$v -eq 1) { Out-Finding Warn 'Registry' 'Defender is disabled by policy (DisableAntiSpyware = 1)' 'Cheats are often kept on disk by disabling Defender first.' }
+    $v = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection' 'DisableRealtimeMonitoring'
+    if ($v -and [int]$v -eq 1) { Out-Finding Warn 'Registry' 'Defender real-time protection is disabled in the registry' '' }
+
+    try {
+        $mp = Get-MpComputerStatus -ErrorAction Stop
+        if ($mp.RealTimeProtectionEnabled) { Out-Line '  [ok] Defender real-time protection: on' -Color 'Green' }
+        else { Out-Finding Warn 'Defender' 'Defender real-time protection is OFF' 'Cheats are often kept on disk by disabling Defender first.' }
+        if (-not $mp.AntivirusEnabled) { Out-Finding Warn 'Defender' 'Defender antivirus is disabled' '' }
+        if ($null -ne $mp.IsTamperProtected -and $mp.IsTamperProtected -eq $false) { Out-Line '  [ i] Defender tamper protection: off' -Color 'DarkGray' }
+    } catch { Out-Line '  [ i] Could not read Defender status (service off or another antivirus)' -Color 'DarkGray' }
+
+    $shell = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' 'Shell'
+    if ($shell -and $shell -notmatch '(?i)^\s*explorer\.exe\s*$') { Out-Finding Warn 'Registry' ("Winlogon Shell was changed: {0}" -f $shell) 'Default is explorer.exe.' }
+    $ui = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' 'Userinit'
+    if ($ui -and $ui -notmatch '(?i)userinit\.exe') { Out-Finding Warn 'Registry' ("Winlogon Userinit was changed: {0}" -f $ui) 'Default is C:\Windows\system32\userinit.exe.' }
+    $appInit = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows' 'AppInit_DLLs'
+    if ($appInit) { Out-Finding Warn 'Registry' 'AppInit_DLLs is not empty' $appInit }
+}
+
+function Invoke-StartupChecks {
+    Out-Section 'Startup items and scheduled tasks'
+    $susp = '(?i)\\temp\\|\\downloads\\|powershell|pwsh|wscript|cscript|mshta|cmd\.exe\s*/c|regsvr32|\.vbs\b|\.hta\b|\.scr\b'
+    $keys = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+    )
+    foreach ($k in $keys) {
+        if (-not (Test-Path $k)) { continue }
+        $props = Get-ItemProperty -Path $k -ErrorAction SilentlyContinue
+        if (-not $props) { continue }
+        foreach ($p in $props.PSObject.Properties) {
+            if ($p.Name -like 'PS*') { continue }
+            $data = [string]$p.Value
+            if ($data -match $susp -or (Test-NameHits $data)) {
+                Out-Finding Warn 'Startup' ("Startup entry '{0}' runs from an unusual place" -f $p.Name) ("$k = $data")
+            } else {
+                Out-Line ("  [ i] Startup: {0} = {1}" -f $p.Name, (Truncate-Text $data 70)) -Color 'DarkGray'
+            }
+        }
+    }
+    $folders = @(
+        (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'),
+        (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Startup')
+    )
+    foreach ($f in $folders) {
+        if (-not (Test-Path -LiteralPath $f)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $f -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' })) {
+            if ($file.Extension.ToLowerInvariant() -in @('.vbs', '.bat', '.cmd', '.ps1', '.hta', '.scr', '.exe') -or (Test-NameHits $file.Name)) {
+                Out-Finding Warn 'Startup' ("Startup folder item: {0}" -f $file.Name) $file.FullName
+            } else {
+                Out-Line ("  [ i] Startup folder: {0}" -f $file.Name) -Color 'DarkGray'
+            }
+        }
+    }
+    try {
+        $tasks = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.State -ne 'Disabled' })
+        $shown = 0
+        foreach ($t in $tasks) {
+            $acts = @()
+            foreach ($a in @($t.Actions)) { $acts += (([string]$a.Execute) + ' ' + ([string]$a.Arguments)).Trim() }
+            $actText = ($acts -join ' ; ')
+            if (-not $actText) { continue }
+            if ($actText -match $susp -or (Test-NameHits $actText)) {
+                Out-Finding Warn 'Scheduled tasks' ("Suspicious scheduled task: {0}" -f $t.TaskName) $actText
+            } elseif ($shown -lt 10) {
+                Out-Line ("  [ i] Task: {0} -> {1}" -f $t.TaskName, (Truncate-Text $actText 60)) -Color 'DarkGray'
+                $shown++
+            }
+        }
+    } catch { Out-Line '  [ i] Scheduled task list not available' -Color 'DarkGray' }
+}
+
+# --------------------------------------------------- events / prefetch ----
+function Get-Events {
+    param([string]$LogName, [int[]]$Ids, [int]$Max = 5)
+    try { return @(Get-WinEvent -FilterHashtable @{ LogName = $LogName; Id = $Ids } -MaxEvents $Max -ErrorAction Stop) } catch { return @() }
+}
+
+function Get-LatestEventTime {
+    param([string]$LogName, [int[]]$Ids)
+    try {
+        $e = @(Get-WinEvent -FilterHashtable @{ LogName = $LogName; Id = $Ids } -MaxEvents 1 -ErrorAction Stop)
+        if ($e.Count -gt 0) { return @{ Time = $e[0].TimeCreated; Error = $null } }
+        return @{ Time = $null; Error = $null }
+    } catch {
+        $msg = $_.Exception.Message
+        if ($msg -match '(?i)no events|not found|does not exist|no occurrences') { return @{ Time = $null; Error = $null } }
+        return @{ Time = $null; Error = $msg }
+    }
+}
+
+function Invoke-EventChecks {
+    Out-Section 'Event log integrity'
+    $checks = @(
+        @{ Log = 'System';      Id = 104;  Sev = 'Bad';  Title = 'System event log was cleared';      Note = 'Event ID 104. Ask when and why the logs were cleared.' },
+        @{ Log = 'Security';    Id = 1102; Sev = 'Bad';  Title = 'Security audit log was cleared';    Note = 'Event ID 1102. Needs admin rights to read.' },
+        @{ Log = 'Application'; Id = 104;  Sev = 'Bad';  Title = 'Application event log was cleared'; Note = 'Event ID 104.' },
+        @{ Log = 'Application'; Id = 3079; Sev = 'Warn'; Title = 'USN journal was deleted';           Note = 'Event ID 3079. Deleting the USN journal is a common way to hide deleted files.' },
+        @{ Log = 'Security';    Id = 4616; Sev = 'Warn'; Title = 'System time was changed';           Note = 'Event ID 4616. Needs admin rights and an audit policy.' }
+    )
+    foreach ($c in $checks) {
+        $r = Get-LatestEventTime -LogName $c.Log -Ids @($c.Id)
+        if ($r.Time) {
+            Out-Finding $c.Sev 'Event log' ("{0} — {1}" -f $c.Title, $r.Time.ToString('yyyy-MM-dd HH:mm:ss')) $c.Note
+        } elseif ($r.Error) {
+            Out-Line ("  [ i] {0}: could not read ({1})" -f $c.Title, (Truncate-Text $r.Error 60)) -Color 'DarkGray'
+        } else {
+            Out-Line ("  [ok] No record: {0}" -f $c.Title) -Color 'DarkGray'
+        }
+    }
+
+    $info = @(
+        @{ Log = 'System'; Id = 1074; Text = 'Last planned shutdown or restart' },
+        @{ Log = 'System'; Id = 6008; Text = 'Last unexpected shutdown' },
+        @{ Log = 'System'; Id = 6005; Text = 'Event log service started' }
+    )
+    foreach ($c in $info) {
+        $r = Get-LatestEventTime -LogName $c.Log -Ids @($c.Id)
+        if ($r.Time) { Out-Line ("  [ i] {0}: {1}" -f $c.Text, $r.Time.ToString('yyyy-MM-dd HH:mm:ss')) -Color 'DarkGray' }
+    }
+    $r = Get-LatestEventTime -LogName 'Microsoft-Windows-Kernel-PnP/Configuration' -Ids @(400)
+    if ($r.Time) { Out-Line ("  [ i] Last device configuration change: {0}" -f $r.Time.ToString('yyyy-MM-dd HH:mm:ss')) -Color 'DarkGray' }
+    $r = Get-LatestEventTime -LogName 'System' -Ids @(225)
+    if ($r.Time) { Out-Line ("  [ i] Last device removal event: {0}" -f $r.Time.ToString('yyyy-MM-dd HH:mm:ss')) -Color 'DarkGray' }
+
+    $def = @(Get-Events -LogName 'Microsoft-Windows-Windows Defender/Operational' -Ids @(1116) -Max 40)
+    $defSeen = @{}
+    $defShown = 0
+    foreach ($e in $def) {
+        $name = ''; $path = ''
+        try {
+            if ($e.Message -match '(?im)^\s*Name:\s*(.+?)\s*$') { $name = $matches[1] }
+            if ($e.Message -match '(?im)^\s*Path:\s*(.+?)\s*$') { $path = $matches[1] }
+        } catch { }
+        $key = ($name + '|' + $path).ToLowerInvariant()
+        if ($defSeen.ContainsKey($key)) { continue }
+        $defSeen[$key] = $true
+        $defShown++
+        if ($defShown -gt 6) { continue }
+        $when = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')
+        $det = ("Detected {0}  {1}" -f $name, $path).Trim()
+        Out-Finding Warn 'Defender' ("Defender detected a threat at {0}" -f $when) $det
+    }
+    if ($defShown -gt 6) { Out-Line ("  [ i] {0} more different Defender detections in the log" -f ($defShown - 6)) -Color 'DarkGray' }
+    if ($def.Count -eq 0) { Out-Line '  [ i] No Defender threat detections in the log' -Color 'DarkGray' }
+
+    $svcEvents = @(Get-Events -LogName 'System' -Ids @(7045) -Max 5)
+    if ($svcEvents.Count -gt 0) {
+        $last = $svcEvents[0].TimeCreated.ToString('yyyy-MM-dd HH:mm')
+        Out-Line ("  [ i] New service was installed at least once; latest: {0}" -f $last) -Color 'DarkGray'
+    }
+}
+
+function Invoke-PrefetchCheck {
+    Out-Section 'Prefetch'
+    if (-not $script:IsAdmin) {
+        Out-Finding Info 'Prefetch' 'Prefetch check needs admin rights' 'Run the tool as admin (it asks itself) to review the prefetch files.'
+        return
+    }
+    $pf = Join-Path $env:SystemRoot 'Prefetch'
+    if (-not (Test-Path -LiteralPath $pf)) {
+        Out-Finding Warn 'Prefetch' 'Prefetch folder not found' 'Prefetch should exist on Windows. It may be disabled.'
+        return
+    }
+    $files = @(Get-ChildItem -LiteralPath $pf -Filter *.pf -Force -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) {
+        Out-Finding Warn 'Prefetch' 'Prefetch folder is empty' 'No .pf files found. Prefetch may be off, which removes evidence of run programs.'
+        return
+    }
+    Out-Line ("  Prefetch files: {0}" -f $files.Count) -Color 'White'
+    $hidden = [System.Collections.Generic.List[string]]::new()
+    $readonly = [System.Collections.Generic.List[string]]::new()
+    $both = [System.Collections.Generic.List[string]]::new()
+    $byHash = @{}
+    $exeHits = [System.Collections.Generic.List[string]]::new()
+    foreach ($f in $files) {
+        $attr = [int]$f.Attributes
+        $isH = ($attr -band [int][IO.FileAttributes]::Hidden) -ne 0
+        $isR = ($attr -band [int][IO.FileAttributes]::ReadOnly) -ne 0
+        if ($isH -and $isR) { $both.Add($f.Name) } elseif ($isH) { $hidden.Add($f.Name) } elseif ($isR) { $readonly.Add($f.Name) }
+        $exe = ($f.Name -replace '-[0-9A-Fa-f]{8}\.pf$', '')
+        if (Test-NameHits $exe) { $exeHits.Add($exe + '.exe') }
+        try {
+            $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+            if (-not $byHash.ContainsKey($hash)) { $byHash[$hash] = [System.Collections.Generic.List[string]]::new() }
+            $byHash[$hash].Add($f.Name)
+        } catch { }
+    }
+    if ($both.Count -gt 0) { Out-Finding Warn 'Prefetch' ("Hidden + read-only prefetch files: {0}" -f $both.Count) (Join-Cap $both.ToArray() 10) }
+    if ($hidden.Count -gt 0) { Out-Finding Warn 'Prefetch' ("Hidden prefetch files: {0}" -f $hidden.Count) (Join-Cap $hidden.ToArray() 10) }
+    if ($readonly.Count -gt 0) { Out-Finding Warn 'Prefetch' ("Read-only prefetch files: {0}" -f $readonly.Count) (Join-Cap $readonly.ToArray() 10) }
+    if ($both.Count + $hidden.Count + $readonly.Count -eq 0) { Out-Line '  [ok] No hidden, read-only or duplicate prefetch files' -Color 'Green' }
+    $dupSets = @()
+    foreach ($k in $byHash.Keys) { if ($byHash[$k].Count -gt 1) { $dupSets += ($byHash[$k] -join ', ') } }
+    if ($dupSets.Count -gt 0) { Out-Finding Warn 'Prefetch' ("Duplicate prefetch files (same content): {0} set(s)" -f $dupSets.Count) (Join-Cap $dupSets 5) }
+    foreach ($n in @($exeHits | Select-Object -Unique | Select-Object -First 10)) {
+        Out-Finding Warn 'Prefetch' ("Prefetch shows this program ran: {0}" -f $n) 'A program with a cheat or macro name ran on this PC.'
+    }
+}
+
+function Invoke-RecycleBinCheck {
+    Out-Section 'Recycle Bin'
+    $root = Join-Path $env:SystemDrive '$Recycle.Bin'
+    if (-not (Test-Path -LiteralPath $root)) { Out-Line '  [ i] Recycle Bin folder not found' -Color 'DarkGray'; return }
+    $items = [System.Collections.Generic.List[object]]::new()
+    $latestDir = $null
+    foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue)) {
+        if (-not $latestDir -or $dir.LastWriteTime -gt $latestDir) { $latestDir = $dir.LastWriteTime }
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir.FullName -Filter '$I*' -File -Force -ErrorAction SilentlyContinue)) {
+            $orig = ''; $del = $null; $size = [int64]0
+            try {
+                $b = [IO.File]::ReadAllBytes($f.FullName)
+                if ($b.Length -ge 26) {
+                    $size = [BitConverter]::ToInt64($b, 8)
+                    $ft = [BitConverter]::ToInt64($b, 16)
+                    if ($ft -gt 0) { try { $del = [DateTime]::FromFileTimeUtc($ft).ToLocalTime() } catch { $del = $null } }
+                    $ver = [BitConverter]::ToInt64($b, 0)
+                    $off = 24
+                    if ($ver -ge 2 -and $b.Length -ge 30) { $off = 28 }
+                    if ($b.Length -gt $off) {
+                        $p = [Text.Encoding]::Unicode.GetString($b, $off, $b.Length - $off)
+                        $nul = $p.IndexOf([char]0)
+                        if ($nul -ge 0) { $p = $p.Substring(0, $nul) }
+                        $orig = ($p -replace '^\\\\\?\\', '').Trim()
+                    }
+                }
+            } catch { }
+            if ($orig) {
+                $nm = $orig
+                $ci = $orig.LastIndexOf('\')
+                if ($ci -ge 0) { $nm = $orig.Substring($ci + 1) }
+                $items.Add([PSCustomObject]@{ Name = $nm; Path = $orig; Deleted = $del; Size = $size })
+            }
+        }
+    }
+    if ($items.Count -eq 0) {
+        if ($latestDir) { Out-Line ("  [ok] Recycle Bin is empty (last changed {0})" -f $latestDir.ToString('yyyy-MM-dd HH:mm:ss')) -Color 'Green' }
+        else { Out-Line '  [ok] Recycle Bin is empty' -Color 'Green' }
+        return
+    }
+    Out-Line ("  Deleted items found: {0}" -f $items.Count) -Color 'White'
+    $sorted = @($items | Sort-Object { if ($_.Deleted) { $_.Deleted } else { [DateTime]::MinValue } } -Descending)
+    $recentCut = (Get-Date).AddDays(-14)
+    $suspicious = @($sorted | Where-Object {
+        (Test-NameHits $_.Name) -or
+        ($_.Path -match '(?i)\.(jar|zip|rar|7z|bat|cmd|ps1|vbs|hta|scr)$') -or
+        (($_.Path -match '(?i)\.(exe|dll)$') -and $_.Deleted -and $_.Deleted -gt $recentCut)
+    })
+    foreach ($it in ($sorted | Select-Object -First 8)) {
+        $when = if ($it.Deleted) { $it.Deleted.ToString('yyyy-MM-dd HH:mm:ss') } else { 'unknown time' }
+        Out-Line ("    {0}  {1}  {2}" -f $when, (Format-Size $it.Size), (Truncate-Text $it.Path 70)) -Color 'DarkGray'
+    }
+    if ($suspicious.Count -gt 0) {
+        foreach ($it in ($suspicious | Select-Object -First 10)) {
+            $when = if ($it.Deleted) { $it.Deleted.ToString('yyyy-MM-dd HH:mm:ss') } else { 'unknown time' }
+            Out-Finding Warn 'Recycle Bin' ("Deleted file: {0}  (deleted {1})" -f $it.Name, $when) ('Original path: ' + $it.Path)
+        }
+    } else {
+        Add-Finding Info 'Recycle Bin' ("{0} deleted item(s), none with cheat names or archive/program extensions" -f $items.Count)
+    }
+}
+
+# ------------------------------------------- history / user folders ------
+function Invoke-HistoryCheck {
+    Out-Section 'PowerShell history'
+    $path = Join-Path $env:APPDATA 'Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt'
+    if (-not (Test-Path -LiteralPath $path)) {
+        Out-Finding Info 'History' 'No PowerShell history file found' 'History may be off, or PowerShell was not used.'
+        return
+    }
+    try {
+        $fi = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        $lines = @(Get-Content -LiteralPath $path -ErrorAction Stop)
+    } catch { Out-Finding Info 'History' 'Could not read PowerShell history' $_.Exception.Message; return }
+    Out-Line ("  File: {0}" -f $path) -Color 'DarkGray'
+    Out-Line ("  Changed: {0}   Lines: {1}   Size: {2}" -f $fi.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'), $lines.Count, (Format-Size $fi.Length)) -Color 'White'
+    if (([int]$fi.Attributes -band [int][IO.FileAttributes]::Hidden) -ne 0) { Out-Line '  [ i] History file is marked hidden' -Color 'DarkGray' }
+    $rx = '(?i)\b(remove-item|rmdir|rd\s+/s|del\s+/|erase|clear-eventlog|wevtutil|vssadmin|sdelete|cipher\s+/w|set-executionpolicy|cheat|wurst|meteor|inject|prefetch|clear-history|invoke-webrequest|iwr\s|irm\s|curl\s|wget\s|\.jar)$'
+    $hits = [System.Collections.Generic.List[object]]::new()
+    $ln = 0
+    foreach ($l in $lines) {
+        $ln++
+        if ($l -match $rx) { $hits.Add([PSCustomObject]@{ Line = $ln; Text = $l }) }
+    }
+    $tail = @($lines | Select-Object -Last 8)
+    if ($tail.Count -gt 0) {
+        Out-Line '  Last commands:' -Color 'DarkGray'
+        foreach ($t in $tail) { Out-Line ("    > {0}" -f (Truncate-Text $t 100)) -Color 'DarkGray' }
+    }
+    if ($hits.Count -gt 0) {
+        $detail = @($hits | Select-Object -Last 15 | ForEach-Object { "line $($_.Line): " + (Truncate-Text $_.Text 110) })
+        Out-Finding Warn 'History' ("Suspicious command(s) in PowerShell history: {0}" -f $hits.Count) ($detail -join "`n")
+    } else {
+        Out-Line ("  [ok] No suspicious commands in history ({0} lines)" -f $lines.Count) -Color 'Green'
+    }
+}
+
+function Invoke-UserFolderCheck {
+    Out-Section 'Recent files, user folders and Temp'
+    $recent = Join-Path $env:APPDATA 'Microsoft\Windows\Recent'
+    if (Test-Path -LiteralPath $recent) {
+        $files = @(Get-ChildItem -LiteralPath $recent -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' } | Sort-Object LastWriteTime -Descending | Select-Object -First 40)
+        Out-Line ("  Recent items (newest {0} shown):" -f [Math]::Min($files.Count, 10)) -Color 'White'
+        foreach ($f in ($files | Select-Object -First 10)) {
+            $disp = $f.Name -replace '\.lnk$', ''
+            Out-Line ("    {0}  {1}" -f $f.LastWriteTime.ToString('MM-dd HH:mm'), (Truncate-Text $disp 90)) -Color 'DarkGray'
+        }
+        $recentHits = @()
+        foreach ($f in $files) {
+            $disp = $f.Name -replace '\.lnk$', ''
+            if ((Test-NameHits $disp) -or $disp -match '(?i)\.(jar|zip|rar|7z)$') { $recentHits += $disp }
+        }
+        if ($recentHits.Count -gt 0) {
+            Out-Finding Warn 'Recent files' ("Recent items that need a look: {0}" -f $recentHits.Count) (Join-Cap @($recentHits | Select-Object -Unique | Select-Object -First 10) 90)
+        }
+    }
+    $userDirs = @()
+    $deskDir = [Environment]::GetFolderPath('Desktop')
+    if ($deskDir) { $userDirs += @{ Name = 'Desktop'; Path = $deskDir } }
+    $userDirs += @{ Name = 'Downloads'; Path = (Join-Path $env:USERPROFILE 'Downloads') }
+    $docsDir = [Environment]::GetFolderPath('MyDocuments')
+    if ($docsDir) { $userDirs += @{ Name = 'Documents'; Path = $docsDir } }
+    foreach ($ud in $userDirs) {
+        $name = [string]$ud.Name; $dir = [string]$ud.Path
+        if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
+        $hits = @(Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction SilentlyContinue | Where-Object { Test-NameHits $_.Name })
+        if ($hits.Count -gt 0) {
+            foreach ($h in ($hits | Select-Object -First 10)) {
+                Out-Finding Warn 'User folders' ("Cheat-related file name in {0}: {1}" -f $name, $h.Name) $h.FullName
+            }
+        } else {
+            Out-Line ("  [ok] {0}: no cheat-related file names" -f $name) -Color 'DarkGray'
+        }
+    }
+    $temp = $env:TEMP
+    if ($temp -and (Test-Path -LiteralPath $temp)) {
+        $cut = (Get-Date).AddDays(-14)
+        $exts = @('.jar', '.zip', '.exe', '.dll', '.bat', '.cmd', '.ps1', '.vbs', '.scr', '.hta')
+        $cands = @(Get-ChildItem -LiteralPath $temp -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $cut -and ($exts -contains $_.Extension.ToLowerInvariant()) } | Sort-Object LastWriteTime -Descending)
+        Out-Line ("  Temp: {0} program/archive file(s) from the last 14 days" -f $cands.Count) -Color 'White'
+        foreach ($c in ($cands | Select-Object -First 8)) {
+            Out-Line ("    {0}  {1}  {2}" -f $c.LastWriteTime.ToString('MM-dd HH:mm'), (Format-Size $c.Length), (Truncate-Text $c.Name 70)) -Color 'DarkGray'
+        }
+        foreach ($c in ($cands | Where-Object { Test-NameHits $_.Name } | Select-Object -First 8)) {
+            Out-Finding Warn 'Temp' ("Cheat-related file in Temp: {0}" -f $c.Name) $c.FullName
+        }
+    }
+}
+
+# --------------------------------------------------- processes and Java ----
+function Get-JavaProcesses {
+    $list = [System.Collections.Generic.List[object]]::new()
+    $procs = @()
+    try { $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'javaw.exe' OR Name = 'java.exe'" -ErrorAction Stop) } catch { }
+    foreach ($p in $procs) {
+        $cmd = [string]$p.CommandLine
+        $argList = @()
+        foreach ($m in [regex]::Matches($cmd, '"[^"]*"|\S+')) { $argList += $m.Value.Trim('"') }
+        $gameDir = $null; $ver = $null
+        for ($i = 0; $i -lt $argList.Count; $i++) {
+            if ($argList[$i] -eq '--gameDir' -and $i + 1 -lt $argList.Count) { $gameDir = $argList[$i + 1] }
+            if ($argList[$i] -eq '--version' -and $i + 1 -lt $argList.Count) { $ver = $argList[$i + 1] }
+        }
+        $start = $null
+        try { if ($p.CreationDate) { $start = $p.CreationDate } } catch { }
+        $list.Add([PSCustomObject]@{ Name = [string]$p.Name; Pid = [int]$p.ProcessId; Executable = [string]$p.ExecutablePath; CommandLine = $cmd; Args = $argList; GameDir = $gameDir; Version = $ver; Start = $start })
+    }
+    return @($list)
+}
+
+function Invoke-ProcessChecks {
+    Out-Section 'Running processes and Java'
+    $procRx = [regex]::new('(?i)(autoclick|autoclicker|cheatengine|cheat engine|processhacker|x64dbg|autohotkey|tinytask|xmousebuttoncontrol|mouse ?recorder|injector|macro)', [Text.RegularExpressions.RegexOptions]::Compiled)
+    $hitCount = 0
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $pn = $p.ProcessName
+        if ($pn -match $procRx -or (Test-NameHits $pn)) {
+            $path = ''
+            try { $path = $p.Path } catch { }
+            $hitCount++
+            Out-Finding Warn 'Processes' ("Program running: {0}.exe  (PID {1})" -f $pn, $p.Id) ('Path: ' + $path)
+        }
+    }
+    if ($hitCount -eq 0) { Out-Line '  [ok] No process with a known cheat, macro or injector name is running' -Color 'Green' }
+
+    $java = @($script:JavaProcs)
+    if ($java.Count -eq 0) {
+        Out-Line '  [ i] No Java process is running (Minecraft is not open)' -Color 'DarkGray'
+        Add-Finding Info 'Java' 'Minecraft was not running during this scan'
+    }
+    foreach ($j in $java) {
+        Out-Line ''
+        Out-Line ("  Java process: {0}  PID {1}" -f $j.Name, $j.Pid) -Color 'White'
+        if ($j.Start) { Out-Line ("    Started : {0}" -f ([datetime]$j.Start).ToString('yyyy-MM-dd HH:mm:ss')) -Color 'DarkGray' }
+        if ($j.Version) { Out-Line ("    Version : {0}" -f $j.Version) -Color 'DarkGray' }
+        if ($j.GameDir) { Out-Line ("    Game dir: {0}" -f $j.GameDir) -Color 'DarkGray' }
+        $flagRx = '(?i)^(-javaagent|-agentpath|-agentlib|-Xbootclasspath|-noverify|-Xverify:none|-djava\.system\.class\.loader|-Djdk\.attach\.allowAttachSelf)'
+        $found = $false
+        foreach ($a in @($j.Args)) {
+            if ($a -match $flagRx) {
+                $found = $true
+                $name = $matches[1]
+                $detail = ''
+                if ($name -match '(?i)^-(javaagent|agentpath|agentlib)') {
+                    $head = ($a -split '=', 2)[0]
+                    $idx = $head.IndexOf(':')
+                    if ($idx -ge 0) {
+                        $agentPath = $head.Substring($idx + 1)
+                        if ($agentPath) {
+                            if ($agentPath -match '(?i)modrinth|theseus|feather|lunar|badlion|curseforge|overwolf|prism|multimc|gdlauncher|sklauncher|tlauncher|atlauncher') {
+                                Out-Line ("    [ i] Launcher Java agent: {0}" -f (Truncate-Text $agentPath 90)) -Color 'DarkGray'
+                                continue
+                            }
+                            $exists = Test-Path -LiteralPath $agentPath
+                            $detail = "Agent file: $agentPath  (exists: $exists)"
+                        }
+                    }
+                }
+                $desc = switch -Regex ($name) {
+                    '(?i)javaagent|agentpath|agentlib' { 'Java agent loaded — code runs inside the game' }
+                    '(?i)xbootclasspath' { 'Boot class path changed — classes can be replaced' }
+                    '(?i)noverify|Xverify' { 'Bytecode verification disabled' }
+                    '(?i)class\.loader' { 'System class loader replaced' }
+                    '(?i)allowAttachSelf' { 'Self-attach allowed — another process can inject code' }
+                }
+                Out-Finding Warn 'JVM' ("Suspicious JVM flag: {0}" -f (Truncate-Text $a 80)) ("$desc`n$detail").Trim()
+            }
+        }
+        if (-not $found) { Out-Line '    [ok] No suspicious JVM flags' -Color 'DarkGray' }
+    }
+}
+
+# --------------------------------------------- Minecraft discovery -------
+function Add-McRoot {
+    param($Roots, $Seen, [string]$Path, [string]$Label)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    $full = $null
+    try { $full = [IO.Path]::GetFullPath($Path.Trim().Trim('"')) } catch { return }
+    $key = $full.TrimEnd('\').ToLowerInvariant()
+    if ($Seen.ContainsKey($key)) { return }
+    if (-not (Test-Path -LiteralPath $full -PathType Container)) { return }
+    $Seen[$key] = $true
+    $Roots.Add([PSCustomObject]@{ Path = $full; Label = $Label })
+}
+
+function Add-ModsFolder {
+    param($List, $Seen, [string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return }
+    $full = $null
+    try { $full = [IO.Path]::GetFullPath($Path).TrimEnd('\') } catch { return }
+    $key = $full.ToLowerInvariant()
+    if ($Seen.ContainsKey($key)) { return }
+    $Seen[$key] = $true
+    $List.Add($full)
+}
+
+function Add-JarFromFolder {
+    param($JarList, $Seen, [string]$Folder, [string]$Kind, [string]$VerName = '')
+    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { return }
+    foreach ($f in @(Get-ChildItem -LiteralPath $Folder -Filter *.jar -File -ErrorAction SilentlyContinue)) {
+        $key = $f.FullName.ToLowerInvariant()
+        if ($Seen.ContainsKey($key)) { continue }
+        $Seen[$key] = $true
+        $JarList.Add([PSCustomObject]@{ Path = $f.FullName; Folder = $Folder; Kind = $Kind; VersionName = $VerName; Size = $f.Length; Sha1 = $null; Sha512 = $null })
+    }
+}
+
+function Get-MinecraftLayout {
+    param([string]$ExtraMods)
+    $roots = [System.Collections.Generic.List[object]]::new()
+    $seen = @{}
+    $cands = @(
+        @{ Path = (Join-Path $env:APPDATA '.minecraft'); Label = 'Official launcher' },
+        @{ Path = (Join-Path $env:APPDATA 'PrismLauncher'); Label = 'Prism Launcher' },
+        @{ Path = (Join-Path $env:APPDATA 'MultiMC'); Label = 'MultiMC' },
+        @{ Path = (Join-Path $env:APPDATA 'PolyMC'); Label = 'PolyMC' },
+        @{ Path = (Join-Path $env:APPDATA 'ModrinthApp'); Label = 'Modrinth App' },
+        @{ Path = (Join-Path $env:APPDATA 'com.modrinth.theseus'); Label = 'Modrinth App' },
+        @{ Path = (Join-Path $env:APPDATA 'gdlauncher_next'); Label = 'GDLauncher' },
+        @{ Path = (Join-Path $env:APPDATA 'ATLauncher'); Label = 'ATLauncher' },
+        @{ Path = (Join-Path $env:APPDATA '.technic'); Label = 'Technic' },
+        @{ Path = (Join-Path $env:APPDATA '.tlauncher'); Label = 'TLauncher' },
+        @{ Path = (Join-Path $env:APPDATA '.lunarclient'); Label = 'Lunar Client' },
+        @{ Path = (Join-Path $env:APPDATA '.badlion'); Label = 'Badlion Client' },
+        @{ Path = (Join-Path $env:APPDATA '.feather'); Label = 'Feather Client' },
+        @{ Path = (Join-Path $env:USERPROFILE 'curseforge'); Label = 'CurseForge' }
+    )
+    foreach ($c in $cands) { Add-McRoot -Roots $roots -Seen $seen -Path $c.Path -Label $c.Label }
+
+    $lp = Join-Path $env:APPDATA '.minecraft\launcher_profiles.json'
+    if (Test-Path -LiteralPath $lp) {
+        try {
+            $j = Get-Content -LiteralPath $lp -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($j.profiles) {
+                foreach ($p in $j.profiles.PSObject.Properties) {
+                    $gd = [string]$p.Value.gameDir
+                    if ($gd) { Add-McRoot -Roots $roots -Seen $seen -Path $gd -Label ('Profile: ' + $p.Name) }
+                }
+            }
+        } catch { }
+    }
+    foreach ($jp in @($script:JavaProcs)) {
+        if ($jp.GameDir) { Add-McRoot -Roots $roots -Seen $seen -Path $jp.GameDir -Label 'Running game' }
+    }
+
+    $modsFolders = [System.Collections.Generic.List[string]]::new()
+    $seenFolders = @{}
+    $jars = [System.Collections.Generic.List[object]]::new()
+    $verJars = [System.Collections.Generic.List[object]]::new()
+    $seenJars = @{}
+    $seenVerJars = @{}
+
+    foreach ($r in $roots) {
+        $root = $r.Path
+        $candMods = [System.Collections.Generic.List[string]]::new()
+        $candMods.Add((Join-Path $root 'mods'))
+        $candMods.Add((Join-Path $root 'minecraft\mods'))
+        $instDir = Join-Path $root 'instances'
+        if (Test-Path -LiteralPath $instDir) {
+            foreach ($inst in @(Get-ChildItem -LiteralPath $instDir -Directory -ErrorAction SilentlyContinue)) {
+                $candMods.Add((Join-Path $inst.FullName 'minecraft\mods'))
+                $candMods.Add((Join-Path $inst.FullName '.minecraft\mods'))
+                $candMods.Add((Join-Path $inst.FullName 'mods'))
+            }
+        }
+        $verRoot = Join-Path $root 'versions'
+        if (Test-Path -LiteralPath $verRoot) {
+            foreach ($vd in @(Get-ChildItem -LiteralPath $verRoot -Directory -ErrorAction SilentlyContinue)) {
+                $candMods.Add((Join-Path $vd.FullName 'mods'))
+                Add-JarFromFolder -JarList $verJars -Seen $seenVerJars -Folder $vd.FullName -Kind 'version' -VerName $vd.Name
+            }
+        }
+        foreach ($mf in $candMods) {
+            if (Test-Path -LiteralPath $mf -PathType Container) { Add-ModsFolder -List $modsFolders -Seen $seenFolders -Path $mf }
+        }
+    }
+
+    if ($ExtraMods) {
+        $extra = $ExtraMods.Trim().Trim('"')
+        if (Test-Path -LiteralPath $extra -PathType Container) {
+            $fi = Get-Item -LiteralPath $extra
+            $sub = Join-Path $fi.FullName 'mods'
+            if ($fi.Name -ne 'mods' -and (Test-Path -LiteralPath $sub -PathType Container)) {
+                Add-ModsFolder -List $modsFolders -Seen $seenFolders -Path $sub
+            } else {
+                Add-ModsFolder -List $modsFolders -Seen $seenFolders -Path $fi.FullName
+            }
+        } else {
+            Out-Finding Warn 'Mods' ("Mods path not found: {0}" -f $ExtraMods) ''
+        }
+    }
+
+    foreach ($mf in $modsFolders) { Add-JarFromFolder -JarList $jars -Seen $seenJars -Folder $mf -Kind 'mod' }
+    return [PSCustomObject]@{ Roots = $roots; ModsFolders = $modsFolders; Jars = $jars; VersionJars = $verJars }
+}
+
+function Invoke-MinecraftChecks {
+    param($Roots)
+    Out-Section 'Minecraft installs, configs and logs'
+    if ($Roots.Count -eq 0) {
+        Out-Finding Info 'Minecraft' 'No Minecraft folder found' 'If Minecraft is somewhere else, pass -ModsPath to scan that folder.'
+        return
+    }
+    foreach ($r in $Roots) {
+        Out-Line ("  [{0}] {1}" -f $r.Label, $r.Path) -Color 'White'
+        $root = $r.Path
+        foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue)) {
+            $ln = $d.Name.ToLowerInvariant()
+            if ($script:CheatClientFolders -contains $ln) {
+                Out-Finding Bad 'Minecraft' ("Cheat client folder found: {0}" -f $d.Name) $d.FullName
+            } elseif ($script:BotFolders -contains $ln) {
+                Out-Finding Warn 'Minecraft' ("Bot folder found: {0}" -f $d.Name) ("$($d.FullName) - automation bot folders are banned on most servers")
+            } elseif (Test-NameHits $d.Name) {
+                Out-Finding Warn 'Minecraft' ("Folder name matches a cheat keyword: {0}" -f $d.Name) $d.FullName
+            }
+        }
+
+        $verRoot = Join-Path $root 'versions'
+        if (Test-Path -LiteralPath $verRoot) {
+            foreach ($vd in @(Get-ChildItem -LiteralPath $verRoot -Directory -ErrorAction SilentlyContinue)) {
+                $vn = $vd.Name
+                $isCheat = ($script:CheatClientFolders -contains $vn.ToLowerInvariant()) -or (@(Get-AllHits $vn).Count -gt 0)
+                if ($isCheat) {
+                    Out-Finding Bad 'Versions' ("Cheat client version installed: {0}" -f $vn) $vd.FullName
+                }
+                $json = Join-Path $vd.FullName ($vn + '.json')
+                $hasJson = Test-Path -LiteralPath $json
+                $vjars = @(Get-ChildItem -LiteralPath $vd.FullName -Filter *.jar -File -ErrorAction SilentlyContinue)
+                if (-not $hasJson -and $vjars.Count -gt 0) {
+                    Out-Finding Warn 'Versions' ("Version folder has a jar but no version JSON: {0}" -f $vn) $vd.FullName
+                }
+                if ($hasJson) {
+                    try {
+                        $j = Get-Content -LiteralPath $json -Raw -ErrorAction Stop | ConvertFrom-Json
+                        $mc = [string]$j.mainClass
+                        if ($mc) {
+                            $ok = ($mc -eq 'net.minecraft.client.main.Main')
+                            if (-not $ok -and $mc -match '(?i)fabric|quilt|knot|launchwrapper|modlauncher|bootstraplauncher|forge|liteloader|ornithe') { $ok = $true }
+                            if (-not $ok) { Out-Finding Warn 'Versions' ("Version '{0}' uses a non-standard main class: {1}" -f $vn, $mc) $json }
+                        }
+                    } catch { }
+                }
+            }
+        }
+
+        $cfg = Join-Path $root 'config'
+        if (Test-Path -LiteralPath $cfg) {
+            $cfgHits = @()
+            try {
+                foreach ($c in @(Get-ChildItem -LiteralPath $cfg -Recurse -Depth 1 -Force -ErrorAction SilentlyContinue | Select-Object -First 600)) {
+                    if (Test-NameHits $c.Name) { $cfgHits += $c.FullName }
+                }
+            } catch { }
+            foreach ($h in ($cfgHits | Select-Object -First 10)) {
+                Out-Finding Warn 'Configs' ("Config name matches a cheat keyword: {0}" -f (Split-Path $h -Leaf)) $h
+            }
+        }
+
+        $logDir = Join-Path $root 'logs'
+        foreach ($lname in @('latest.log', 'debug.log')) {
+            $lp = Join-Path $logDir $lname
+            if (-not (Test-Path -LiteralPath $lp)) { continue }
+            try {
+                $tail = @(Get-Content -LiteralPath $lp -Tail 4000 -ErrorAction Stop)
+                $hitLines = [System.Collections.Generic.List[string]]::new()
+                $hitKws = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($line in $tail) {
+                    $t = $line
+                    if ($t.Length -gt 2000) { $t = $t.Substring(0, 2000) }
+                    $hits = @(Get-AllHits $t)
+                    if ($hits.Count -gt 0) {
+                        foreach ($h in $hits) { [void]$hitKws.Add($h) }
+                        if ($hitLines.Count -lt 3) { $hitLines.Add((Truncate-Text $line 150)) }
+                    }
+                }
+                if ($hitKws.Count -gt 0) {
+                    Out-Finding Warn 'Logs' ("Cheat keyword(s) in {0}: {1}" -f $lname, (Join-Cap @($hitKws | Sort-Object) 70)) ($hitLines -join "`n")
+                } else {
+                    Out-Line ("  [ok] {0}: no cheat keywords in the last {1} lines" -f $lname, $tail.Count) -Color 'DarkGray'
+                }
+            } catch { }
+        }
+    }
+}
+
+# --------------------------------------------------- jar deep scan --------
+function Get-ObfStats {
+    param([string[]]$ClassNames)
+    $s = @{ Total = 0; Numeric = 0; Unicode = 0; Fullwidth = 0; Japanese = 0; Single = 0; Two = 0; Gibberish = 0; NoVowel = 0; Confusion = 0; SingleCharPkg = 0; Chain3 = 0 }
+    foreach ($cn in $ClassNames) {
+        $segs = @(($cn -replace '\.class$', '') -split '[/\\]')
+        if ($segs.Count -eq 0) { continue }
+        $leaf = [string]$segs[$segs.Count - 1]
+        if (-not $leaf) { continue }
+        $s.Total++
+        if ($leaf -match '^\d+$') { $s.Numeric++ }
+        if ($leaf -match '[^\x00-\x7F]') { $s.Unicode++ }
+        if ($leaf -cmatch '[\uFF21-\uFF3A\uFF41-\uFF5A\uFF10-\uFF19]') { $s.Fullwidth++ }
+        if ($leaf -cmatch '[\u3040-\u30FF]') { $s.Japanese++ }
+        if ($leaf -match '^[A-Za-z]$') { $s.Single++ }
+        elseif ($leaf -match '^[A-Za-z]{2}$') { $s.Two++ }
+        if ($leaf -match '^[Il1O0]+$' -or $leaf -match '^_+$') { $s.Confusion++ }
+        if ($leaf.Length -ge 3 -and $leaf.Length -le 8 -and $leaf -match '^[A-Za-z]+$') {
+            $vowels = ([regex]::Matches($leaf, '[aeiouAEIOU]')).Count
+            if ($vowels -eq 0) { $s.NoVowel++ }
+            if ($leaf -match '[bcdfghjklmnpqrstvwxyzBCDFGHJKLMNPQRSTVWXYZ]{3,}' -and ($vowels / $leaf.Length) -lt 0.3) { $s.Gibberish++ }
+        }
+        if ($segs.Count -gt 1) {
+            for ($i = 0; $i -lt $segs.Count - 1; $i++) { if ($segs[$i].Length -eq 1) { $s.SingleCharPkg++ } }
+            $run = 0; $max = 0
+            foreach ($g in $segs) {
+                if ($g.Length -eq 1) { $run++; if ($run -gt $max) { $max = $run } } else { $run = 0 }
+            }
+            if ($max -ge 3) { $s.Chain3++ }
+        }
+    }
+    return $s
+}
+
+function Get-ObfFlags {
+    param($Stats)
+    $flags = [System.Collections.Generic.List[string]]::new()
+    $t = [int]$Stats.Total
+    if ($t -lt 8) { return $flags }
+    $numP = [int][Math]::Round(($Stats.Numeric / $t) * 100)
+    $uniP = [int][Math]::Round(($Stats.Unicode / $t) * 100)
+    $fwP = [int][Math]::Round(($Stats.Fullwidth / $t) * 100)
+    $jpP = [int][Math]::Round(($Stats.Japanese / $t) * 100)
+    $s1P = [int][Math]::Round(($Stats.Single / $t) * 100)
+    $s2P = [int][Math]::Round(($Stats.Two / $t) * 100)
+    $gibP = [int][Math]::Round(($Stats.Gibberish / $t) * 100)
+    $novP = [int][Math]::Round(($Stats.NoVowel / $t) * 100)
+    $confP = [int][Math]::Round(($Stats.Confusion / $t) * 100)
+    $chainP = [int][Math]::Round(($Stats.Chain3 / $t) * 100)
+    if ($numP -ge 20) { $flags.Add("Numeric class names — $numP% ($($Stats.Numeric) classes)") }
+    if ($uniP -ge 10) { $flags.Add("Unicode class names — $uniP% ($($Stats.Unicode) classes)") }
+    if ($Stats.Fullwidth -gt 0) { $flags.Add("Fullwidth Unicode class names — $fwP% ($($Stats.Fullwidth) classes)") }
+    if ($Stats.Japanese -gt 0) { $flags.Add("Japanese kana class names — $jpP% ($($Stats.Japanese) classes)") }
+    if ($s1P -ge 15) { $flags.Add("Single-letter class names — $s1P% ($($Stats.Single) classes)") }
+    if ($s2P -ge 20) { $flags.Add("Two-letter class names — $s2P% ($($Stats.Two) classes)") }
+    if ($gibP -ge 5) { $flags.Add("Gibberish class names — $gibP% ($($Stats.Gibberish) classes)") }
+    if ($novP -ge 8) { $flags.Add("No-vowel class names — $novP% ($($Stats.NoVowel) classes)") }
+    if ($confP -ge 3) { $flags.Add("Confusion-char class names (Il1O0/_) — $confP% ($($Stats.Confusion) classes)") }
+    if ($Stats.SingleCharPkg -ge 6) { $flags.Add("Single-char package paths — $($Stats.SingleCharPkg) path segments like a/b/c") }
+    if ($chainP -ge 25) { $flags.Add("Heavy obfuscation — $chainP% of classes use single-letter package paths (a/b/c style)") }
+    return $flags
+}
+
+function Invoke-JarDeepScan {
+    param([string]$Path, [switch]$SkipObf)
+    $res = [PSCustomObject]@{
+        Path = $Path; Ok = $false; Error = $null
+        ModId = ''; ModName = ''; ModVersion = ''; HasNative = $false
+        Keywords = @(); Clients = @()
+        Flags = [System.Collections.Generic.List[object]]::new()
+        ObfFlags = [System.Collections.Generic.List[string]]::new()
+        Notes = [System.Collections.Generic.List[string]]::new()
+        Obf = @{ Total = 0 }; ClassCount = 0
+    }
+    $zip = $null
+    try { $zip = [IO.Compression.ZipFile]::OpenRead($Path) }
+    catch { $res.Error = $_.Exception.Message; return $res }
+
+    $sample = [System.Text.StringBuilder]::new()
+    $sampleSize = 0
+    $maxSample = 8 * 1024 * 1024
+    $maxEntry = 2 * 1024 * 1024
+    $classNames = [System.Collections.Generic.List[string]]::new()
+    $nested = [System.Collections.Generic.List[string]]::new()
+    $archives = [System.Collections.Generic.List[object]]::new()
+    $archives.Add(@{ Zip = $zip; Outer = $true })
+    $entryCount = 0
+
+    try {
+        $fabricJson = Get-ZipEntryText -Archive $zip -Name 'fabric.mod.json'
+        if ($fabricJson) {
+            if ($fabricJson -match '"id"\s*:\s*"([^"]+)"') { $res.ModId = $matches[1] }
+            if ($fabricJson -match '"name"\s*:\s*"([^"]+)"') { $res.ModName = $matches[1] }
+            if ($fabricJson -match '"version"\s*:\s*"([^"]+)"') { $res.ModVersion = $matches[1] }
+        }
+        foreach ($tname in @('META-INF/mods.toml', 'META-INF/neoforge.mods.toml')) {
+            $toml = Get-ZipEntryText -Archive $zip -Name $tname
+            if ($toml) {
+                if (-not $res.ModId -and $toml -match '(?m)^\s*modId\s*=\s*"([^"]+)"') { $res.ModId = $matches[1] }
+                if (-not $res.ModName -and $toml -match '(?m)^\s*displayName\s*=\s*"([^"]+)"') { $res.ModName = $matches[1] }
+                if (-not $res.ModVersion -and $toml -match '(?m)^\s*version\s*=\s*"([^"]+)"') { $res.ModVersion = $matches[1] }
+            }
+        }
+        $mcmod = Get-ZipEntryText -Archive $zip -Name 'mcmod.info'
+        if ($mcmod -and -not $res.ModId -and $mcmod -match '"modid"\s*:\s*"([^"]+)"') { $res.ModId = $matches[1] }
+
+        $ai = 0
+        while ($ai -lt $archives.Count) {
+            $arch = $archives[$ai]; $ai++
+            foreach ($entry in $arch.Zip.Entries) {
+                $entryCount++
+                if ($entryCount -gt 60000) { break }
+                $name = $entry.FullName
+                if ($arch.Outer -and $name -match '^META-INF/(jars|jarjar)/[^/]+\.jar$') {
+                    $nested.Add([IO.Path]::GetFileName($name))
+                    if ($archives.Count -lt 25 -and $entry.Length -gt 0 -and $entry.Length -lt 30MB) {
+                        try {
+                            $s = $entry.Open()
+                            $ms = New-Object IO.MemoryStream
+                            try { $s.CopyTo($ms) } finally { $s.Dispose() }
+                            $ms.Position = 0
+                            $inner = [IO.Compression.ZipArchive]::new($ms, [IO.Compression.ZipArchiveMode]::Read)
+                            $archives.Add(@{ Zip = $inner; Outer = $false })
+                        } catch { }
+                    }
+                    continue
+                }
+                $ext = [IO.Path]::GetExtension($name).ToLowerInvariant()
+                if ($ext -eq '.class') {
+                    if ($name -match '(?i)(^|/)module-info\.class$') { continue }
+                    $classNames.Add($name)
+                    if ($sampleSize -lt $maxSample) { [void]$sample.Append($name).Append("`n"); $sampleSize += $name.Length + 1 }
+                }
+                if ($ext -in @('.dll', '.so', '.jnilib', '.dylib')) { $res.HasNative = $true }
+                if ($ext -in @('.class', '.json', '.toml', '.cfg', '.properties', '.txt', '.lang', '.mf', '.yml', '.yaml', '.info')) {
+                    if ($entry.Length -le 0 -or $entry.Length -gt $maxEntry) { continue }
+                    if ($sampleSize -ge $maxSample) { continue }
+                    try {
+                        $s = $entry.Open()
+                        $ms = New-Object IO.MemoryStream
+                        try { $s.CopyTo($ms) } finally { $s.Dispose() }
+                        $txt = [Text.Encoding]::UTF8.GetString($ms.ToArray())
+                        [void]$sample.Append($txt).Append("`n")
+                        $sampleSize += $txt.Length + 1
+                    } catch { }
+                }
+            }
+        }
+    } catch {
+        $res.Error = $_.Exception.Message
+    } finally {
+        foreach ($a in $archives) { try { $a.Zip.Dispose() } catch { } }
+    }
+    $res.Ok = $true
+    $res.ClassCount = $classNames.Count
+    Write-DebugMark ("{0}: classes={1} archives={2} sample={3} bytes" -f (Split-Path $Path -Leaf), $classNames.Count, $archives.Count, $sampleSize)
+
+    $text = $sample.ToString()
+    $norm = ConvertTo-ScanText $text
+    $low = $norm.ToLowerInvariant()
+    Write-DebugMark 'text normalized'
+
+    $hits = @(Get-AllHits $norm)
+    $res.Keywords = @($hits | Where-Object { -not $script:ClientSet.Contains($_) } | Sort-Object)
+    $res.Clients = @($hits | Where-Object { $script:ClientSet.Contains($_) } | Sort-Object)
+    Write-DebugMark ("hits: {0} keywords, {1} clients" -f @($res.Keywords).Count, @($res.Clients).Count)
+
+    if (-not $SkipObf -and $classNames.Count -gt 0) {
+        $stats = Get-ObfStats -ClassNames $classNames.ToArray()
+        $res.Obf = $stats
+        foreach ($f in @(Get-ObfFlags -Stats $stats)) { $res.ObfFlags.Add($f) }
+        foreach ($obName in $script:Obfuscators.Keys) {
+            foreach ($tok in $script:Obfuscators[$obName]) {
+                if ($low.Contains($tok)) { $res.ObfFlags.Add("Known cheat obfuscator detected — $obName"); break }
+            }
+        }
+    }
+    Write-DebugMark 'obf done'
+
+    $obfTotal = [int]$res.Obf.Total
+    $obfHeavy = (@($res.ObfFlags | Where-Object { $_ -match 'Heavy obfuscation|obfuscator|Unicode|Fullwidth|Japanese|Numeric class' }).Count -gt 0) -or ($obfTotal -gt 0 -and $res.Obf.Single -ge (0.3 * $obfTotal))
+
+    $flags = $res.Flags
+    $hasRuntime = $low.Contains('java/lang/runtime') -and $low.Contains('getruntime') -and $low.Contains('exec')
+    if ($hasRuntime) {
+        if ($obfHeavy) { Add-JFlag $flags 'High' 'Runs OS commands — Runtime.exec() inside obfuscated code' }
+        else { Add-JFlag $flags 'Med' 'Can run OS commands — Runtime.exec()' }
+    }
+    if ($low.Contains('java/lang/processbuilder')) { Add-JFlag $flags 'Med' 'Can start programs — ProcessBuilder' }
+    $hasOpen = $low.Contains('openconnection')
+    if ($hasOpen -and $low.Contains('httpurlconnection') -and $low.Contains('fileoutputstream')) {
+        Add-JFlag $flags 'High' 'Downloads files from a remote server — HTTP + FileOutputStream'
+    }
+    if ($hasOpen -and $low.Contains('setdooutput') -and $low.Contains('getoutputstream') -and $low.Contains('getproperty')) {
+        Add-JFlag $flags 'High' 'Sends local data to a remote server — HTTP POST with system properties'
+    }
+    if ($low.Contains('discord.com/api/webhooks') -or $low.Contains('discordapp.com/api/webhooks')) {
+        Add-JFlag $flags 'High' 'Contains a Discord webhook — can send data to an external server'
+    }
+    if ($low.Contains('com/sun/tools/attach') -or $low.Contains('jdk/internal/attach')) {
+        Add-JFlag $flags 'High' 'Uses the JVM attach API — can inject code into another Java process'
+    }
+    $hasDefine = $low.Contains('defineclass')
+    $hasUrlCl = $low.Contains('urlclassloader')
+    if ($hasDefine -and $low.Contains('java/util/base64')) { Add-JFlag $flags 'High' 'Loads hidden classes at runtime — Base64 + defineClass' }
+    elseif ($hasDefine -or $hasUrlCl) { Add-JFlag $flags 'Med' 'Loads classes at runtime — defineClass / URLClassLoader' }
+    if ($low.Contains('java/lang/instrument') -and ($low.Contains('premain') -or $low.Contains('agentmain'))) {
+        Add-JFlag $flags 'Med' 'Java instrumentation agent — premain/agentmain'
+    }
+    $cmdHit = $false
+    foreach ($tok in @('cmd.exe', 'powershell.exe', 'powershell -', 'schtasks', 'regsvr32', 'mshta', 'wscript.shell', 'vssadmin', 'wevtutil', 'bitsadmin', 'certutil')) {
+        if ($low.Contains($tok)) { $cmdHit = $true; break }
+    }
+    if ($cmdHit) {
+        if ($obfHeavy) { Add-JFlag $flags 'High' 'Contains Windows command strings inside obfuscated code' }
+        else { Add-JFlag $flags 'Med' 'Contains Windows command strings — can run scripts or change settings' }
+    }
+    if ($low.Contains('jnativehook')) { Add-JFlag $flags 'Med' 'Uses JNativeHook — global keyboard and mouse hook' }
+    if ($res.ModId -and ($script:LegitModIds -contains $res.ModId.ToLowerInvariant())) {
+        $danger = (@($flags | Where-Object { $_.Level -eq 'High' }).Count -gt 0) -or $obfHeavy
+        if ($danger) { Add-JFlag $flags 'High' "Fake mod identity — claims to be '$($res.ModId)' (a known legit mod) but has dangerous code" }
+    }
+
+    if ($res.HasNative) { $res.Notes.Add('Contains native libraries (.dll / .so)') }
+    if ($nested.Count -gt 0) {
+        $res.Notes.Add(("Nested JARs ({0}): {1}" -f $nested.Count, (Join-Cap $nested.ToArray() 90)))
+        if ($nested.Count -eq 1 -and $res.ClassCount -lt 3) { $res.Notes.Add("Hollow shell — only $($res.ClassCount) own class(es), wraps: " + $nested[0]) }
+        foreach ($nj in $nested) {
+            $b = [IO.Path]::GetFileNameWithoutExtension($nj)
+            if ($b -notmatch '\d' -and $b -notmatch '^(?i)(com|org|net|io|dev|me|xyz|gg|app|lib|fabric|quilt|forge|neoforge)[_-]') {
+                $res.Notes.Add("Nested JAR with no version: $nj"); break
+            }
+        }
+    }
+    return $res
+}
+
+function Resolve-JarVerdict {
+    param($Scan, [bool]$IsVersion)
+    $kw = @($Scan.Keywords); $cl = @($Scan.Clients)
+    $hi = @($Scan.Flags | Where-Object { $_.Level -eq 'High' })
+    $md = @($Scan.Flags | Where-Object { $_.Level -eq 'Med' })
+    $obf = @($Scan.ObfFlags)
+    $cat = 'Unknown'; $lvl = ''
+    if ($cl.Count -gt 0) { $cat = 'Suspicious'; $lvl = 'High' }
+    elseif ($hi.Count -gt 0) { $cat = 'Injection'; $lvl = 'High' }
+    elseif ($kw.Count -gt 0) { $cat = 'Suspicious'; if ($kw.Count -ge 3) { $lvl = 'High' } else { $lvl = 'Med' } }
+    elseif ($md.Count -gt 0) { $cat = 'Injection'; $lvl = 'Med' }
+    elseif ($obf.Count -gt 0 -and -not $IsVersion) {
+        $cat = 'Obfuscated'
+        if (@($obf | Where-Object { $_ -match 'obfuscator|Heavy|Unicode|Fullwidth|Japanese|Numeric' }).Count -gt 0) { $lvl = 'Med' } else { $lvl = 'Low' }
+    }
+    elseif ($IsVersion) { $cat = 'Version' }
+    return [PSCustomObject]@{ Category = $cat; Level = $lvl }
+}
+
+function Add-JFlag {
+    param($List, [string]$Level, [string]$Text)
+    $List.Add([PSCustomObject]@{ Level = $Level; Text = $Text })
+}
+
+function Get-KeywordHitsClient {
+    param([string]$Text)
+    return @(Get-AllHits $Text | Where-Object { $script:ClientSet.Contains($_) })
+}
+
+# ---------------------------------------------------- online databases -----
+$script:ProjectCache = @{}
+$script:ModrinthError = $null
+$script:MegabaseDown = $false
+
+function Get-ModrinthVersions {
+    param([string[]]$Hashes)
+    $map = @{}
+    $script:ModrinthError = $null
+    $uniq = @($Hashes | Where-Object { $_ } | ForEach-Object { $_.ToString().ToLowerInvariant() } | Select-Object -Unique)
+    if ($uniq.Count -eq 0) { return $map }
+    for ($i = 0; $i -lt $uniq.Count; $i += 100) {
+        $end = [Math]::Min($i + 99, $uniq.Count - 1)
+        $chunk = @($uniq[$i..$end])
+        $body = (@{ hashes = $chunk; algorithm = 'sha1' } | ConvertTo-Json -Compress)
+        try {
+            $resp = Invoke-RestMethod -Uri 'https://api.modrinth.com/v2/version_files' -Method Post -Body $body -ContentType 'application/json' -Headers @{ 'User-Agent' = $script:UserAgent } -TimeoutSec 20 -ErrorAction Stop
+            if ($resp) {
+                foreach ($p in $resp.PSObject.Properties) { $map[$p.Name.ToLowerInvariant()] = $p.Value }
+            }
+        } catch {
+            $code = 0
+            try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { }
+            if ($code -ne 404) { $script:ModrinthError = $_.Exception.Message }
+        }
+    }
+    return $map
+}
+
+function Get-ModrinthProject {
+    param([string]$ProjectId)
+    if (-not $ProjectId) { return $null }
+    if ($script:ProjectCache.ContainsKey($ProjectId)) { return $script:ProjectCache[$ProjectId] }
+    $p = $null
+    try {
+        $p = Invoke-RestMethod -Uri ('https://api.modrinth.com/v2/project/' + [uri]::EscapeDataString($ProjectId)) -Headers @{ 'User-Agent' = $script:UserAgent } -TimeoutSec 12 -ErrorAction Stop
+    } catch { $p = $null }
+    $script:ProjectCache[$ProjectId] = $p
+    return $p
+}
+
+function Get-MegabaseInfo {
+    param([string]$Sha1)
+    if (-not $Sha1) { return $null }
+    foreach ($h in @($Sha1.ToLowerInvariant(), $Sha1.ToUpperInvariant())) {
+        try {
+            $r = Invoke-RestMethod -Uri ("https://megabase.vercel.app/api/query?hash=$h") -Method Get -TimeoutSec 6 -ErrorAction Stop -Headers @{ 'User-Agent' = $script:UserAgent }
+            if ($r -and $r.error) { return $null }
+            if ($r -and $r.data) { return $r.data }
+            return $null
+        } catch {
+            $code = 0
+            try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { }
+            if ($code -eq 404) { return $null }
+            $script:MegabaseDown = $true
+            return $null
+        }
+    }
+    return $null
+}
+
+# ------------------------------------------------------ mod folder scan ----
+function New-JarResult {
+    param([string]$Path, [string]$Folder, [string]$Kind, $Size, [string]$Sha1)
+    return [PSCustomObject]@{
+        FileName = [IO.Path]::GetFileName($Path); FilePath = $Path; Folder = $Folder; Kind = $Kind
+        Size = $Size; Sha1 = $Sha1; Source = $null; ModTitle = ''
+        Category = 'Unknown'; Level = ''
+        Clients = @(); Keywords = @(); Flags = @(); ObfFlags = @(); Notes = @()
+    }
+}
+
+function Invoke-ModsScan {
+    param($Layout)
+    Out-Section 'Minecraft mods analysis'
+    $modJars = @($Layout.Jars)
+    $verJars = @($Layout.VersionJars)
+
+    if ($Layout.ModsFolders.Count -eq 0) {
+        Out-Finding Info 'Mods' 'No mods folder found' 'Looked in the usual launcher folders. Use -ModsPath to scan a custom folder.'
+    } else {
+        foreach ($mf in $Layout.ModsFolders) { Out-Line ("  Mods folder: {0}" -f $mf) -Color 'DarkGray' }
+    }
+    Out-Line ("  Found {0} mod jar(s) and {1} version jar(s)" -f $modJars.Count, $verJars.Count) -Color 'White'
+    if ($modJars.Count -eq 0 -and $verJars.Count -eq 0) { return $null }
+
+    # 1. hashes (mod jars and version jars)
+    $allToHash = @($modJars) + @($verJars)
+    $i = 0
+    foreach ($j in $allToHash) {
+        $i++
+        Write-ProgressLine ("[{0}/{1}] Hashing {2}" -f $i, $allToHash.Count, [IO.Path]::GetFileName($j.Path))
+        $h = Get-FileHashes -Path $j.Path
+        if ($h -and $h.Sha1) { $j.Sha1 = $h.Sha1; $j.Sha512 = $h.Sha512; $j.Size = $h.Size }
+    }
+    Clear-ProgressLine
+
+    # 1b. official Minecraft client hashes, so real vanilla version jars are never deep scanned
+    $officialByVer = @{}
+    if ($verJars.Count -gt 0) {
+        $man = $null
+        try { $man = Invoke-RestMethod -Uri 'https://launchermeta.mojang.com/mc/game/version_manifest_v2.json' -Headers @{ 'User-Agent' = $script:UserAgent } -TimeoutSec 15 -ErrorAction Stop } catch { $man = $null }
+        if ($man -and $man.versions) {
+            $wantIds = @{}
+            foreach ($vj in $verJars) { if ($vj.VersionName) { $wantIds[$vj.VersionName.ToLowerInvariant()] = $true } }
+            $have = 0
+            foreach ($mv in @($man.versions)) {
+                $id = [string]$mv.id
+                if ($id -and $wantIds.ContainsKey($id.ToLowerInvariant()) -and $mv.url) {
+                    try {
+                        $vmeta = Invoke-RestMethod -Uri $mv.url -Headers @{ 'User-Agent' = $script:UserAgent } -TimeoutSec 12 -ErrorAction Stop
+                        if ($vmeta -and $vmeta.downloads -and $vmeta.downloads.client -and $vmeta.downloads.client.sha1) {
+                            $officialByVer[$id.ToLowerInvariant()] = ([string]$vmeta.downloads.client.sha1).ToLowerInvariant()
+                            $have++
+                        }
+                    } catch { }
+                }
+            }
+            Out-Line ("  Mojang: official client hash known for {0} of {1} installed version(s)" -f $have, $wantIds.Count) -Color 'DarkGray'
+        } else {
+            Out-Line '  [ i] Could not read the Mojang version list (offline); version jars are checked by shape only' -Color 'DarkGray'
+        }
+    }
+
+    # 2. Modrinth
+    $mrVersions = @{}
+    if ($modJars.Count -gt 0) {
+        Write-ProgressLine 'Checking hashes on Modrinth...'
+        $mrVersions = Get-ModrinthVersions -Hashes @($modJars | ForEach-Object { $_.Sha1 })
+        Clear-ProgressLine
+        if ($script:ModrinthError) {
+            Out-Finding Info 'Mods' 'Modrinth lookup did not work (offline or blocked)' (Truncate-Text $script:ModrinthError 140)
+        } else {
+            $mrHit = @($modJars | Where-Object { $_.Sha1 -and $mrVersions.ContainsKey($_.Sha1) }).Count
+            Out-Line ("  Modrinth: {0} of {1} mod hash(es) verified" -f $mrHit, $modJars.Count) -Color 'DarkGray'
+        }
+        $pidSeen = @{}; $i = 0
+        foreach ($j in $modJars) {
+            if (-not ($j.Sha1 -and $mrVersions.ContainsKey($j.Sha1))) { continue }
+            $prid = [string]$mrVersions[$j.Sha1].project_id
+            if ($prid -and -not $pidSeen.ContainsKey($prid)) {
+                $pidSeen[$prid] = $true; $i++
+                Write-ProgressLine "[$i] Reading Modrinth project info..."
+                [void](Get-ModrinthProject -ProjectId $prid)
+            }
+        }
+        if ($pidSeen.Count -gt 0) { Clear-ProgressLine }
+    }
+
+    # 3. Megabase for mods that Modrinth does not know
+    $mbByPath = @{}
+    $unknownMb = @($modJars | Where-Object { $_.Sha1 -and -not $mrVersions.ContainsKey($_.Sha1) })
+    $mbCap = 40; $mbTried = 0
+    foreach ($j in $unknownMb) {
+        if ($mbTried -ge $mbCap -or $script:MegabaseDown) { break }
+        $mbTried++
+        Write-ProgressLine ("[{0}/{1}] Megabase lookup: {2}" -f $mbTried, [Math]::Min($mbCap, $unknownMb.Count), [IO.Path]::GetFileName($j.Path))
+        $mb = Get-MegabaseInfo -Sha1 $j.Sha1
+        if ($mb) { $mbByPath[$j.Path] = $mb }
+    }
+    if ($mbTried -gt 0) { Clear-ProgressLine }
+    if ($script:MegabaseDown) { Out-Line '  [ i] Megabase did not answer; skipped the rest of those lookups' -Color 'DarkGray' }
+
+    # 4. classify + deep scan
+    $scanTotal = $modJars.Count + $verJars.Count
+    $scanIdx = 0
+    $results = [System.Collections.Generic.List[object]]::new()
+    foreach ($j in $modJars) {
+        $R = New-JarResult -Path $j.Path -Folder $j.Folder -Kind 'mod' -Size $j.Size -Sha1 $j.Sha1
+        $R.Source = Get-DownloadSource -Path $j.Path
+        $ver = $null
+        if ($j.Sha1 -and $mrVersions.ContainsKey($j.Sha1)) { $ver = $mrVersions[$j.Sha1] }
+        $verified = $false; $forged = $false
+        $baseCat = $null; $baseLvl = ''; $baseClients = @()
+
+        if ($ver) {
+            $proj = Get-ModrinthProject -ProjectId ([string]$ver.project_id)
+            $title = if ($proj -and $proj.title) { [string]$proj.title } else { [string]$ver.name }
+            $slug = if ($proj -and $proj.slug) { [string]$proj.slug } else { '' }
+            $R.ModTitle = $title
+            $expect = @()
+            foreach ($f in @($ver.files)) {
+                if ($f.hashes -and $f.hashes.sha1 -and ([string]$f.hashes.sha1).ToLowerInvariant() -eq $j.Sha1) {
+                    if ($f.hashes.sha512) { $expect += ([string]$f.hashes.sha512).ToLowerInvariant() }
+                }
+            }
+            if ($expect.Count -gt 0 -and $j.Sha512 -and ($expect -notcontains $j.Sha512)) { $forged = $true }
+            else { $verified = $true }
+            $ch = @(Get-KeywordHitsClient ($title + ' ' + $slug))
+            if ($verified -and $ch.Count -gt 0) { $baseCat = 'Suspicious'; $baseLvl = 'High'; $baseClients = $ch }
+        } elseif ($mbByPath.ContainsKey($j.Path)) {
+            $mb = $mbByPath[$j.Path]
+            $mbName = if ($mb.name) { [string]$mb.name } else { '' }
+            $R.ModTitle = $mbName
+            $ch = @(Get-KeywordHitsClient $mbName)
+            if ($ch.Count -gt 0) { $baseCat = 'Suspicious'; $baseLvl = 'High'; $baseClients = $ch }
+            else { $verified = $true }
+        }
+
+        if ($verified -and -not $baseCat) {
+            $R.Category = 'Verified'
+        } else {
+            $scanIdx++
+            Write-ProgressLine ("Scanning {0}/{1}: {2}" -f $scanIdx, $scanTotal, $R.FileName)
+            $scan = Invoke-JarDeepScan -Path $j.Path
+            if ($scan.Error -and -not $scan.Ok) {
+                $R.Category = 'Failed'; $R.Level = 'Med'
+                $R.Notes = @('Could not open jar: ' + (Truncate-Text $scan.Error 120))
+            } else {
+                $R.Keywords = @($scan.Keywords)
+                $R.Clients = @(@($baseClients) + @($scan.Clients) | Select-Object -Unique)
+                $R.Flags = @($scan.Flags); $R.ObfFlags = @($scan.ObfFlags); $R.Notes = @($scan.Notes)
+                if (@($R.Clients).Count -gt 0) { $R.Category = 'Suspicious'; $R.Level = 'High' }
+                else {
+                    $v = Resolve-JarVerdict -Scan $scan -IsVersion $false
+                    $R.Category = $v.Category; $R.Level = $v.Level
+                }
+                if ($forged) {
+                    $msg = "Forged file — SHA-1 matches '$($R.ModTitle)' on Modrinth, but SHA-512 does not"
+                    $R.Flags = @([PSCustomObject]@{ Level = 'High'; Text = $msg }) + @($R.Flags)
+                    $R.Category = 'Suspicious'; $R.Level = 'High'
+                }
+                if ($baseCat -and $R.Category -ne 'Suspicious') {
+                    $R.Category = $baseCat; $R.Level = $baseLvl
+                }
+            }
+        }
+        $results.Add($R)
+    }
+
+    # 5. version jars (keywords and injection only, no obfuscation maths)
+    $verResults = [System.Collections.Generic.List[object]]::new()
+    $verClean = 0
+    foreach ($j in $verJars) {
+        $R = New-JarResult -Path $j.Path -Folder $j.Folder -Kind 'version' -Size $j.Size -Sha1 $j.Sha1
+        $vkey = if ($j.VersionName) { $j.VersionName.ToLowerInvariant() } else { '' }
+        $offSha = $null
+        if ($vkey -and $officialByVer.ContainsKey($vkey)) { $offSha = $officialByVer[$vkey] }
+        if ($offSha -and $j.Sha1 -and $j.Sha1 -eq $offSha) { $verClean++; continue }
+        $stdMain = $false
+        $vjson = Join-Path $j.Folder ($j.VersionName + '.json')
+        if (Test-Path -LiteralPath $vjson) {
+            try {
+                $vmeta = Get-Content -LiteralPath $vjson -Raw -ErrorAction Stop | ConvertFrom-Json
+                $mc = [string]$vmeta.mainClass
+                if (-not $mc -or $mc -eq 'net.minecraft.client.main.Main' -or $mc -match '(?i)fabric|quilt|knot|launchwrapper|modlauncher|bootstraplauncher|forge|liteloader|ornithe') { $stdMain = $true }
+            } catch { }
+        }
+        if (-not $offSha -and $stdMain) { $verClean++; continue }
+        $scanIdx++
+        Write-ProgressLine ("Scanning {0}/{1}: {2}" -f $scanIdx, $scanTotal, $R.FileName)
+        $scan = Invoke-JarDeepScan -Path $j.Path -SkipObf
+        if ($scan.Error -and -not $scan.Ok) {
+            $R.Category = 'Failed'; $R.Level = 'Med'
+            $R.Notes = @('Could not open jar: ' + (Truncate-Text $scan.Error 120))
+            $verResults.Add($R)
+        } else {
+            $R.Keywords = @($scan.Keywords); $R.Clients = @($scan.Clients); $R.Flags = @($scan.Flags); $R.Notes = @($scan.Notes)
+            $v = Resolve-JarVerdict -Scan $scan -IsVersion $true
+            $R.Category = $v.Category; $R.Level = $v.Level
+            if ($R.Category -eq 'Version') { $R.Category = 'VersionCustom'; $R.Level = 'Low' }
+            $verResults.Add($R)
+        }
+    }
+    if ($scanTotal -gt 0) { Clear-ProgressLine }
+
+    return [PSCustomObject]@{ Mods = $results; VersionFlagged = $verResults; VerClean = $verClean; VerTotal = $verJars.Count; ModTotal = $modJars.Count }
+}
+
+# ------------------------------------------------------------ report ------
+function Write-ResultCard {
+    param($R)
+    switch ($R.Category) {
+        'Suspicious' { $tag = 'SUSPICIOUS'; $col = 'Red'; $bar = 'DarkRed' }
+        'Injection'  { $tag = 'INJECTION';  $col = 'Magenta'; $bar = 'DarkMagenta' }
+        'Obfuscated' { $tag = 'OBFUSCATED'; $col = 'Yellow'; $bar = 'DarkYellow' }
+        default { return }
+    }
+    $lvlTxt = if ($R.Level) { " [$($R.Level.ToUpper())]" } else { '' }
+    Out-Line ''
+    Out-Line ('  ' + ('-' * 74)) -Color $bar
+    Out-Line ("  [{0}]{1} {2}   ({3})" -f $tag, $lvlTxt, $R.FileName, (Format-Size $R.Size)) -Color $col
+    Out-Line ("  Path: {0}" -f $R.FilePath) -Color 'DarkGray'
+    if ($R.ModTitle) { Out-Line ("  Project: {0}" -f $R.ModTitle) -Color 'DarkGray' }
+    if ($R.Source) { Out-Line ("  Source : {0}" -f $R.Source) -Color 'DarkGray' }
+    if (@($R.Clients).Count -gt 0) { Out-Line ("  Client : {0}" -f (@($R.Clients) -join ', ')) -Color 'Red' }
+    if (@($R.Keywords).Count -gt 0) {
+        Out-Line ("  Keywords ({0}): {1}" -f @($R.Keywords).Count, (Join-Cap @($R.Keywords) 88)) -Color 'Yellow'
+    }
+    if (@($R.Flags).Count -gt 0) {
+        foreach ($f in @($R.Flags)) {
+            $fc = if ($f.Level -eq 'High') { 'Red' } else { 'Yellow' }
+            Out-Line ("    [{0}] {1}" -f $f.Level.ToUpper(), $f.Text) -Color $fc
+        }
+    }
+    if (@($R.ObfFlags).Count -gt 0) {
+        Out-Line '  Obfuscation signs:' -Color 'DarkYellow'
+        foreach ($o in @($R.ObfFlags | Select-Object -First 10)) { Out-Line ("    - {0}" -f $o) -Color 'DarkYellow' }
+    }
+    if (@($R.Notes).Count -gt 0) {
+        foreach ($n in @($R.Notes | Select-Object -First 5)) { Out-Line ("    note: {0}" -f $n) -Color 'DarkGray' }
+    }
+    Out-Line ('  ' + ('-' * 74)) -Color $bar
+}
+
+function Show-ModsReport {
+    param($Out)
+    $all = @($Out.Mods) + @($Out.VersionFlagged)
+    $verified = @($all | Where-Object { $_.Category -eq 'Verified' })
+    $unknown = @($all | Where-Object { $_.Category -eq 'Unknown' })
+    $failed = @($all | Where-Object { $_.Category -eq 'Failed' })
+    $susp = @($all | Where-Object { $_.Category -eq 'Suspicious' } | Sort-Object @{ Expression = { if ($_.Level -eq 'High') { 0 } else { 1 } } }, FileName)
+    $inj = @($all | Where-Object { $_.Category -eq 'Injection' } | Sort-Object @{ Expression = { if ($_.Level -eq 'High') { 0 } else { 1 } } }, FileName)
+    $obf = @($all | Where-Object { $_.Category -eq 'Obfuscated' } | Sort-Object @{ Expression = { if ($_.Level -eq 'Med') { 0 } else { 1 } } }, FileName)
+
+    if ($verified.Count -gt 0) {
+        Out-Line ''
+        Out-Line ("  VERIFIED MODS ({0}) — hash matches Modrinth / Megabase" -f $verified.Count) -Color 'Green'
+        Out-Line ('  ' + ('-' * 70)) -Color 'DarkGreen'
+        foreach ($r in ($verified | Sort-Object FileName)) {
+            $title = if ($r.ModTitle) { $r.ModTitle } else { $r.FileName }
+            Out-Line ("  [ok] {0,-36} {1}" -f (Truncate-Text $title 36), (Truncate-Text $r.FileName 34)) -Color 'Gray'
+        }
+        Add-Finding Ok 'Mods' ("{0} mod(s) verified by file hash" -f $verified.Count)
+    }
+
+    foreach ($r in $susp) {
+        Write-ResultCard -R $r
+        $area = if ($r.Kind -eq 'version') { 'Versions' } else { 'Mods' }
+        $sev = if ($r.Level -eq 'High') { 'Bad' } else { 'Warn' }
+        $why = @()
+        if (@($r.Clients).Count -gt 0) { $why += ('cheat client: ' + (@($r.Clients) -join ', ')) }
+        if (@($r.Keywords).Count -gt 0) { $why += ('keywords (' + @($r.Keywords).Count + '): ' + (Join-Cap @($r.Keywords) 60)) }
+        $detail = ($why -join ' | ')
+        if (@($r.Notes).Count -gt 0) { $detail = ($detail + "`n" + (@($r.Notes) -join ' | ')).Trim() }
+        Add-Finding $sev $area ("{0} — suspicious [{1}]" -f $r.FileName, $r.Level.ToUpper()) $detail.Trim()
+    }
+
+    foreach ($r in $inj) {
+        Write-ResultCard -R $r
+        $area = if ($r.Kind -eq 'version') { 'Versions' } else { 'Mods' }
+        $sev = if ($r.Level -eq 'High') { 'Bad' } else { 'Warn' }
+        $ftext = @($r.Flags | ForEach-Object { $_.Text })
+        if (@($r.Keywords).Count -gt 0) { $ftext += ('keywords: ' + (Join-Cap @($r.Keywords) 50)) }
+        Add-Finding $sev $area ("{0} — injection / bypass signs [{1}]" -f $r.FileName, $r.Level.ToUpper()) ($ftext -join "`n")
+    }
+
+    foreach ($r in $obf) {
+        Write-ResultCard -R $r
+        $area = if ($r.Kind -eq 'version') { 'Versions' } else { 'Mods' }
+        Add-Finding Warn $area ("{0} — obfuscated code [{1}]" -f $r.FileName, $r.Level.ToUpper()) ((@($r.ObfFlags) | Select-Object -First 4) -join "`n")
+    }
+
+    foreach ($r in $failed) {
+        $area = if ($r.Kind -eq 'version') { 'Versions' } else { 'Mods' }
+        Out-Line ''
+        Out-Line ("  [!!] Could not scan {0}" -f $r.FileName) -Color 'Yellow'
+        foreach ($n in @($r.Notes)) { Out-Line ("       {0}" -f $n) -Color 'DarkGray' }
+        Add-Finding Warn $area ("Could not scan {0}" -f $r.FileName) (@($r.Notes) -join ' ')
+    }
+
+    if ($unknown.Count -gt 0) {
+        Out-Line ''
+        Out-Line ("  UNKNOWN MODS ({0}) — not in any database, no cheat signs found" -f $unknown.Count) -Color 'Yellow'
+        Out-Line ('  ' + ('-' * 70)) -Color 'DarkYellow'
+        foreach ($r in ($unknown | Sort-Object FileName)) {
+            $src = if ($r.Source) { $r.Source } else { 'unknown' }
+            Out-Line ("  [ ?] {0,-42} {1,-15} {2}" -f (Truncate-Text $r.FileName 42), (Truncate-Text $src 15), (Format-Size $r.Size)) -Color 'Gray'
+        }
+        Out-Line '        Ask where each unknown mod came from before you trust it.' -Color 'DarkYellow'
+        Add-Finding Info 'Mods' ("{0} unknown mod(s) — not in Modrinth or Megabase" -f $unknown.Count)
+    }
+
+    if ($Out.VerTotal -gt 0) {
+        $verCustom = @($Out.VersionFlagged | Where-Object { $_.Category -eq 'VersionCustom' })
+        $verReal = @($Out.VersionFlagged | Where-Object { $_.Category -ne 'VersionCustom' })
+        Out-Line ''
+        Out-Line ("  VERSION JARS: {0} checked, {1} official/known, {2} flagged" -f $Out.VerTotal, $Out.VerClean, $verReal.Count) -Color 'DarkGray'
+        Add-Finding Ok 'Versions' ("{0} version jar(s) checked, {1} official/known" -f $Out.VerTotal, $Out.VerClean)
+        foreach ($r in $verCustom) {
+            Out-Line ("  [ !] Version jar does not match the official file: {0}" -f $r.FilePath) -Color 'Yellow'
+            Add-Finding Warn 'Versions' ("Version jar does not match the official Mojang file: {0}" -f $r.FileName) ("Path: " + $r.FilePath)
+        }
+    }
+}
+
+# --------------------------------------------------- summary and main ----
+function Show-Banner {
+    $line = '=' * 78
+    Out-Line $line -Color 'DarkCyan'
+    Out-Line '  SAGE SS  -  Minecraft screen share analyzer' -Color 'Cyan'
+    Out-Line '  Checks system tampering, mods, versions and running Java.' -Color 'DarkCyan'
+    Out-Line ("  Version {0}   |   Read-only: nothing on this PC is changed" -f $script:Version) -Color 'DarkGray'
+    Out-Line $line -Color 'DarkCyan'
+    Out-Line ("  PC: {0}   User: {1}" -f $env:COMPUTERNAME, "$env:USERDOMAIN\$env:USERNAME") -Color 'White'
+    $adm = if ($script:IsAdmin) { 'yes' } else { 'no (limited checks)' }
+    Out-Line ("  Time: {0}   Admin: {1}" -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $adm) -Color 'White'
+    if (-not $script:IsAdmin) { Out-Line '  [ i] Security log and Prefetch checks work best in an admin window.' -Color 'Yellow' }
+}
+
+function Invoke-SelfElevate {
+    if ($script:IsAdmin -or $NoElevate) { return }
+    $psArgs = $null
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+        $psArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+        if ($ModsOnly) { $psArgs += ' -ModsOnly' }
+        if ($SystemOnly) { $psArgs += ' -SystemOnly' }
+        if ($NoReport) { $psArgs += ' -NoReport' }
+        if ($ModsPath) { $psArgs += " -ModsPath `"$ModsPath`"" }
+        if ($ReportPath) { $psArgs += " -ReportPath `"$ReportPath`"" }
+    } elseif ($script:SelfUrl -and $script:SelfUrl -notmatch 'USER/REPO') {
+        $psArgs = "-NoProfile -ExecutionPolicy Bypass -Command `"Invoke-Expression (Invoke-RestMethod '$($script:SelfUrl)')`""
+    }
+    if (-not $psArgs) { return }
+    Write-Host '  Asking for administrator rights. A new Command Prompt window will open...' -ForegroundColor Yellow
+    try {
+        Start-Process -FilePath 'cmd.exe' -ArgumentList ('/k powershell.exe ' + $psArgs) -Verb RunAs | Out-Null
+        exit
+    } catch {
+        Write-Host '  Administrator rights were not granted. Continuing with limited checks.' -ForegroundColor Yellow
+    }
+}
+
+function Show-Summary {
+    param($ModOut)
+    Out-Section 'Summary'
+    if ($ModOut) {
+        $mods = @($ModOut.Mods)
+        Out-Line ("  Mods scanned      : {0}" -f $mods.Count) -Color 'White'
+        Out-Line ("    Verified        : {0}" -f @($mods | Where-Object { $_.Category -eq 'Verified' }).Count) -Color 'Green'
+        Out-Line ("    Unknown         : {0}" -f @($mods | Where-Object { $_.Category -eq 'Unknown' }).Count) -Color 'Yellow'
+        Out-Line ("    Suspicious      : {0}" -f @($mods | Where-Object { $_.Category -eq 'Suspicious' }).Count) -Color 'Red'
+        Out-Line ("    Injection signs : {0}" -f @($mods | Where-Object { $_.Category -eq 'Injection' }).Count) -Color 'Magenta'
+        Out-Line ("    Obfuscated      : {0}" -f @($mods | Where-Object { $_.Category -eq 'Obfuscated' }).Count) -Color 'Yellow'
+        Out-Line ("    Unreadable      : {0}" -f @($mods | Where-Object { $_.Category -eq 'Failed' }).Count) -Color 'Yellow'
+        $verFlagged = @($ModOut.VersionFlagged | Where-Object { $_.Category -ne 'VersionCustom' }).Count
+        Out-Line ("  Version jars      : {0} checked, {1} official/known, {2} flagged" -f $ModOut.VerTotal, $ModOut.VerClean, $verFlagged) -Color 'White'
+    }
+    $bad = @($script:Findings | Where-Object { $_.Severity -eq 'Bad' })
+    $warn = @($script:Findings | Where-Object { $_.Severity -eq 'Warn' })
+    Out-Line ("  High findings: {0}   Warnings: {1}" -f $bad.Count, $warn.Count) -Color 'White'
+
+    Out-Section 'Findings to review'
+    if ($bad.Count -eq 0 -and $warn.Count -eq 0) {
+        Out-Line '  No high or medium findings. Unknown mods still need a quick look.' -Color 'Green'
+    } else {
+        foreach ($f in $bad) {
+            Out-Line ("  [HIGH]  {0}: {1}" -f $f.Area, $f.Title) -Color 'Red'
+            if ($f.Detail) {
+                $first = @($f.Detail -split "`n")[0]
+                Out-Line ("          {0}" -f (Truncate-Text $first 140)) -Color 'DarkGray'
+            }
+        }
+        foreach ($f in $warn) {
+            Out-Line ("  [WARN]  {0}: {1}" -f $f.Area, $f.Title) -Color 'Yellow'
+            if ($f.Detail) {
+                $first = @($f.Detail -split "`n")[0]
+                Out-Line ("          {0}" -f (Truncate-Text $first 140)) -Color 'DarkGray'
+            }
+        }
+    }
+
+    Out-Line ''
+    $line = '=' * 78
+    if ($bad.Count -gt 0) {
+        Out-Line $line -Color 'Red'
+        Out-Line ("  VERDICT: EVIDENCE FOUND — {0} high finding(s), {1} warning(s)" -f $bad.Count, $warn.Count) -Color 'Red'
+        Out-Line '  Review every item marked HIGH or WARN before you decide anything.' -Color 'White'
+        Out-Line $line -Color 'Red'
+    } elseif ($warn.Count -gt 0) {
+        Out-Line $line -Color 'Yellow'
+        Out-Line ("  VERDICT: NEEDS MANUAL REVIEW — {0} warning(s), no high findings" -f $warn.Count) -Color 'Yellow'
+        Out-Line '  Look at the warnings one by one. A warning alone is not proof.' -Color 'White'
+        Out-Line $line -Color 'Yellow'
+    } else {
+        Out-Line $line -Color 'Green'
+        Out-Line '  VERDICT: NO CHEAT EVIDENCE FOUND' -Color 'Green'
+        Out-Line '  No high or medium findings.' -Color 'White'
+        Out-Line $line -Color 'Green'
+    }
+}
+
+# ------------------------------------------------------------- main -------
+$script:StartTime = Get-Date
+
+# Run from Command Prompt only.
+if (-not $env:SAGESS_TEST -and -not (Test-StartedFromCmd)) {
+    $line = '=' * 78
+    Write-Host ''
+    Write-Host $line -ForegroundColor Red
+    Write-Host '  SAGE SS runs from Command Prompt (cmd.exe) only.' -ForegroundColor Red
+    Write-Host '  Open Command Prompt and paste the SageSS command there.' -ForegroundColor Yellow
+    Write-Host $line -ForegroundColor Red
+    Write-Host ''
+    exit 1
+}
+
+$script:IsAdmin = Test-Admin
+if (-not $script:IsAdmin) { Invoke-SelfElevate }
+$script:IsAdmin = Test-Admin
+
+$script:JavaProcs = @()
+try { $script:JavaProcs = @(Get-JavaProcesses) } catch { }
+
+Show-Banner
+
+$modOut = $null
+if (-not $ModsOnly) {
+    Invoke-SystemInfo
+    Invoke-ServiceChecks
+    Invoke-RegistryChecks
+    Invoke-StartupChecks
+    Invoke-EventChecks
+    Invoke-PrefetchCheck
+    Invoke-RecycleBinCheck
+    Invoke-HistoryCheck
+    Invoke-UserFolderCheck
+    Invoke-ProcessChecks
+}
+
+$layout = $null
+if (-not $SystemOnly) {
+    $layout = Get-MinecraftLayout -ExtraMods $ModsPath
+    Invoke-MinecraftChecks -Roots $layout.Roots
+    $modOut = Invoke-ModsScan -Layout $layout
+    if ($modOut) { Show-ModsReport -Out $modOut }
+}
+
+Show-Summary -ModOut $modOut
+
+if (-not $NoReport) {
+    try {
+        $rpath = $ReportPath
+        if (-not $rpath) {
+            $desk = [Environment]::GetFolderPath('Desktop')
+            if (-not $desk -or -not (Test-Path -LiteralPath $desk)) { $desk = $env:USERPROFILE }
+            $rpath = Join-Path $desk ("SageSS-{0}-{1}.txt" -f $env:COMPUTERNAME, (Get-Date).ToString('yyyyMMdd-HHmmss'))
+        }
+        $rdir = [IO.Path]::GetDirectoryName($rpath)
+        if ($rdir -and -not (Test-Path -LiteralPath $rdir)) { [void](New-Item -ItemType Directory -Path $rdir -Force) }
+        Add-ReportLine ''
+        Add-ReportLine ("Report created: {0}" -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))
+        Add-ReportLine 'This tool gives evidence, not proof. Review flagged items by hand.'
+        Set-Content -LiteralPath $rpath -Value $script:Report -Encoding UTF8 -ErrorAction Stop
+        Out-Line ''
+        Out-Line ("  Report saved: {0}" -f $rpath) -Color 'Cyan'
+        Out-Line '  Send this file to staff. It has the full scan result.' -Color 'DarkGray'
+    } catch {
+        Out-Line ("  Could not save report: {0}" -f $_.Exception.Message) -Color 'Yellow'
+    }
+}
+
+Out-Line ("  Scan took {0:N1} seconds." -f ((Get-Date) - $script:StartTime).TotalSeconds) -Color 'DarkGray'
+Out-Line ''
+Out-Line '  Evidence, not proof. Check every flagged item by hand.' -Color 'DarkGray'
+if (-not $NoPause) {
+    try { Write-Host ''; Read-Host '  Press Enter to exit' | Out-Null } catch { }
+}
+
+
+
+
+
+
+
+
+
