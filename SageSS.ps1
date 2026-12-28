@@ -14,7 +14,7 @@ param(
     [string]$ReportPath = ''
 )
 
-$script:Version = '1.6.0'
+$script:Version = '1.7.0'
 $script:SelfUrl = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'
 $script:UserAgent = "SageSS/$($script:Version) (Minecraft screenshare analyzer)"
 
@@ -489,6 +489,20 @@ function Test-NameHits {
     param([string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return $false }
     return (@(Get-AllHits $Text).Count -gt 0)
+}
+
+# Like Get-AllHits, but no separator removal: a key must appear exactly as written.
+# Used where word joins would make false matches (e.g. 'NonCritical_setup' != 'Criticals').
+function Get-StrictHits {
+    param([string]$Text)
+    $res = [System.Collections.Generic.List[string]]::new()
+    if ([string]::IsNullOrEmpty($Text)) { return @() }
+    $lc = $Text.ToLowerInvariant()
+    foreach ($k in $script:AllKeys) {
+        if ($k.Length -lt 4) { continue }
+        if ($lc.Contains($k.ToLowerInvariant())) { $res.Add($k) }
+    }
+    return @($res)
 }
 
 # NFKC turns fullwidth letters (Auto) into normal ASCII. Zero-width characters go away.
@@ -1309,6 +1323,32 @@ function Invoke-DefenderExclusionCheck {
     } elseif ($all.Count -eq 0 -and $exts.Count -eq 0 -and -not $denied) {
         Out-Line '  [ok] Defender: no exclusions' -Color 'Green'
     }
+    # Threat history: Defender may have already found or blocked a cheat tool.
+    try {
+        $mp = @(Get-MpThreat -ErrorAction Stop)
+        $nameById = @{}
+        foreach ($x in $mp) { if ($x.ThreatID) { $nameById[[string]$x.ThreatID] = [string]$x.ThreatName } }
+        $dets = @(Get-MpThreatDetection -ErrorAction Stop | Sort-Object InitialDetectionTime -Descending | Select-Object -First 20)
+        $dhits = 0
+        foreach ($d in $dets) {
+            $tid = [string]$d.ThreatID
+            $tn = ''
+            if ($nameById.ContainsKey($tid)) { $tn = $nameById[$tid] }
+            $res = @()
+            if ($d.Resources) { foreach ($rr in @($d.Resources)) { $s = [string]$rr; if ($s -and $s -ne 'file:_') { $res += $s } } }
+            $txt = ($tn + ' ' + ($res -join ' ')).Trim()
+            $when = ''
+            try { if ($d.InitialDetectionTime) { $when = ([DateTime]$d.InitialDetectionTime).ToString('yyyy-MM-dd HH:mm') } } catch { }
+            if ((Test-NameHits $txt) -or ($tn -match '(?i)HackTool|Cheat')) {
+                $dhits++
+                if ($dhits -le 6) {
+                    Out-Finding Warn 'Defender history' ("Defender found or blocked a cheat tool before ({0})" -f $when) (Truncate-Text $txt 140)
+                }
+            }
+        }
+        if ($dets.Count -eq 0) { Out-Line '  [ok] Defender threat history: no detections' -Color 'Green' }
+        elseif ($dhits -eq 0) { Out-Line ("  [ok] Defender threat history: {0} detection(s), none cheat-related" -f $dets.Count) -Color 'Green' }
+    } catch { Out-Line '  [ i] Defender threat history not available (needs admin)' -Color 'DarkGray' }
 }
 
 function Invoke-ArchiveCheck {
@@ -1543,6 +1583,151 @@ function Invoke-LauncherArgsCheck {
         }
     }
     if ($found -eq 0) { Out-Line ("  [ok] {0} launcher setting file(s) checked, no cheat Java arguments" -f $checked) -Color 'Green' }
+}
+
+function Convert-BytesToScanText {
+    param([byte[]]$Bytes, [int]$MaxChars = 400000)
+    if (-not $Bytes -or $Bytes.Length -eq 0) { return '' }
+    $u = [Text.Encoding]::Unicode.GetString($Bytes)
+    $a = [Text.Encoding]::ASCII.GetString($Bytes)
+    $sb = [Text.StringBuilder]::new()
+    foreach ($src in @($u, $a)) {
+        foreach ($m in [regex]::Matches($src, '[A-Za-z0-9\\/._:\- ]{4,}')) {
+            [void]$sb.Append($m.Value).Append("`n")
+            if ($sb.Length -gt $MaxChars) { break }
+        }
+        if ($sb.Length -gt $MaxChars) { break }
+    }
+    return $sb.ToString()
+}
+
+function Invoke-DialogMruCheck {
+    Out-Section 'File dialog history (open and save boxes)'
+    $base = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32'
+    $found = 0; $checked = 0
+    try {
+        if (Test-Path $base) {
+            $keys = @(Get-ChildItem -Path $base -Recurse -ErrorAction SilentlyContinue)
+            foreach ($k in $keys) {
+                $props = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+                if (-not $props) { continue }
+                foreach ($p in $props.PSObject.Properties) {
+                    if ($p.Name -like 'PS*' -or $p.Name -like 'MRUList*') { continue }
+                    if ($p.Value -isnot [byte[]]) { continue }
+                    $checked++
+                    $txt = Convert-BytesToScanText ([byte[]]$p.Value) 60000
+                    $hits = @(Get-AllHits $txt)
+                    if ($hits.Count -gt 0) {
+                        $found++
+                        if ($found -le 8) {
+                            $sample = @($txt -split "`n" | Where-Object { Test-NameHits $_ } | Select-Object -First 1)
+                            Out-Finding Bad 'File dialogs' ("Cheat name in file dialog history ({0})" -f $k.PSChildName) ((Join-Cap @($hits | Sort-Object) 90) + "`n" + (Truncate-Text ([string]$sample).Trim() 130))
+                        }
+                    }
+                }
+            }
+        }
+    } catch { }
+    if ($found -eq 0) { Out-Line ("  [ok] {0} file dialog history entries checked, none match a cheat name" -f $checked) -Color 'Green' }
+}
+
+function Invoke-BookmarkCheck {
+    Out-Section 'Browser bookmarks'
+    $local = $env:LOCALAPPDATA
+    $chromium = @(
+        (Join-Path $local 'Google\Chrome\User Data'),
+        (Join-Path $local 'Microsoft\Edge\User Data'),
+        (Join-Path $local 'BraveSoftware\Brave-Browser\User Data'),
+        (Join-Path $local 'Vivaldi\User Data'),
+        (Join-Path $local 'Chromium\User Data')
+    )
+    $checked = 0; $found = 0
+    foreach ($root in $chromium) {
+        if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+        $browser = Split-Path (Split-Path $root -Parent) -Leaf
+        $profs = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' })
+        foreach ($pr in $profs) {
+            $bm = Join-Path $pr.FullName 'Bookmarks'
+            if (-not (Test-Path -LiteralPath $bm)) { continue }
+            $checked++
+            try { $txt = Get-Content -LiteralPath $bm -Raw -ErrorAction Stop } catch { continue }
+            if (-not $txt) { continue }
+            $hits = @(); $names = @()
+            foreach ($u in @(Get-PrintableUrls $txt)) { if (Test-NameHits $u) { $hits += ('Website: ' + (Truncate-Text $u 120)) } }
+            foreach ($m in [regex]::Matches($txt, '"name"\s*:\s*"([^"]{1,120})"')) {
+                if (Test-NameHits $m.Groups[1].Value) { $names += ('Bookmark: ' + $m.Groups[1].Value) }
+            }
+            if ($hits.Count -gt 0 -or $names.Count -gt 0) {
+                $found++
+                Out-Finding Bad 'Bookmarks' ("{0}: cheat website in bookmarks ({1} hit(s))" -f $browser, ($hits.Count + $names.Count)) ((@($hits + $names | Select-Object -Unique | Select-Object -First 8)) -join "`n")
+            }
+        }
+    }
+    if ($found -eq 0) { Out-Line ("  [ok] {0} bookmark file(s) checked, no cheat websites" -f $checked) -Color 'Green' }
+}
+
+function Invoke-CrashRecordCheck {
+    param($Roots)
+    Out-Section 'Crash reports (Windows Error Reporting, Minecraft)'
+    $found = 0; $checked = 0
+    $wer = @(
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\WER\ReportArchive'),
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\WER\ReportQueue'),
+        (Join-Path $env:ProgramData 'Microsoft\Windows\WER\ReportArchive'),
+        (Join-Path $env:ProgramData 'Microsoft\Windows\WER\ReportQueue'),
+        (Join-Path $env:LOCALAPPDATA 'CrashDumps')
+    )
+    foreach ($d in $wer) {
+        if (-not $d) { continue }
+        try { $exists = Test-Path -LiteralPath $d -ErrorAction SilentlyContinue } catch { $exists = $false }
+        if (-not $exists) { continue }
+        $items = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 150)
+        foreach ($it in $items) {
+            $checked++
+            $h1 = @(Get-StrictHits $it.Name)
+            $nameHit = ($h1.Count -gt 0)
+            $detail = ''
+            if ($nameHit) { $detail = Join-Cap @($h1 | Select-Object -First 3) 80 }
+            if ($it.PSIsContainer) {
+                $rep = Join-Path $it.FullName 'Report.wer'
+                try { $hasRep = Test-Path -LiteralPath $rep -ErrorAction SilentlyContinue } catch { $hasRep = $false }
+                if ($hasRep) {
+                    try {
+                        $txt = Get-Content -LiteralPath $rep -Raw -ErrorAction Stop
+                        if ($txt) { $h = @(Get-StrictHits $txt); if ($h.Count -gt 0) { $nameHit = $true; if (-not $detail) { $detail = Join-Cap @($h | Select-Object -First 3) 80 } } }
+                    } catch { }
+                }
+            }
+            if ($nameHit) {
+                $found++
+                if ($found -le 8) {
+                    Out-Finding Bad 'Crash records' ("Cheat program crash record ({0})" -f $it.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) ($detail + "`n" + $it.FullName)
+                }
+            }
+        }
+    }
+    foreach ($r in @($Roots)) {
+        $root = [string]$r.Path
+        if (-not $root) { continue }
+        $cr = Join-Path $root 'crash-reports'
+        if (-not (Test-Path -LiteralPath $cr)) { continue }
+        $files = @(Get-ChildItem -LiteralPath $cr -File -Filter '*.txt' -Force -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 8)
+        foreach ($cf in $files) {
+            $checked++
+            try { $ct = @(Get-Content -LiteralPath $cf.FullName -Tail 400 -ErrorAction Stop) } catch { continue }
+            $h = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($l in $ct) {
+                $t = [string]$l
+                if ($t.Length -gt 2000) { $t = $t.Substring(0, 2000) }
+                foreach ($x in @(Get-AllHits $t)) { [void]$h.Add($x) }
+            }
+            if ($h.Count -gt 0) {
+                $found++
+                if ($found -le 12) { Out-Finding Warn 'Crash reports' ("Cheat keyword(s) in Minecraft crash report {0} ({1})" -f $cf.Name, $cf.LastWriteTime.ToString('yyyy-MM-dd')) (Join-Cap @($h | Sort-Object) 80) }
+            }
+        }
+    }
+    if ($found -eq 0) { Out-Line ("  [ok] {0} crash report(s) checked, no cheat names" -f $checked) -Color 'Green' }
 }
 
 # --------------------------------------------------- processes and Java ----
@@ -1916,6 +2101,28 @@ function Invoke-MinecraftChecks {
                 }
             }
         }
+
+        # Deep file sweep: jar / exe / dll files anywhere in the Minecraft folder, outside mods, versions and libraries.
+        $deepChecked = 0; $deepFound = 0
+        try {
+            $skipDirs = @('mods', 'versions', 'libraries', 'assets', 'jre', 'runtime', 'natives', 'saves', 'logs', 'crash-reports', 'screenshots', 'resourcepacks', 'shaderpacks')
+            $cands2 = [System.Collections.Generic.List[object]]::new()
+            $subDirs = @(Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $skipDirs -notcontains $_.Name.ToLowerInvariant() })
+            foreach ($sd in $subDirs) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $sd.FullName -Recurse -Depth 2 -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(jar|exe|dll)$' } | Select-Object -First 400)) { $cands2.Add($f) }
+                if ($cands2.Count -ge 1500) { break }
+            }
+            foreach ($f in $cands2) {
+                $deepChecked++
+                if (Test-NameHits $f.Name) {
+                    $deepFound++
+                    if ($deepFound -le 10) {
+                        Out-Finding Bad 'Minecraft' ("Cheat-related file deep in the Minecraft folder: {0}" -f $f.Name) $f.FullName
+                    }
+                }
+            }
+        } catch { }
+        if ($deepFound -eq 0) { Out-Line ("  [ok] Deep file sweep: {0} jar/exe/dll file(s) outside mods and versions, no cheat names" -f $deepChecked) -Color 'DarkGray' }
 
         $cfg = Join-Path $root 'config'
         if (Test-Path -LiteralPath $cfg) {
@@ -2976,6 +3183,8 @@ if (-not $ModsOnly) {
     Invoke-WmiPersistenceCheck
     Invoke-JumpListCheck
     Invoke-ShellTraceCheck
+    Invoke-DialogMruCheck
+    Invoke-BookmarkCheck
     Invoke-ProcessChecks
 }
 
@@ -2984,6 +3193,7 @@ if (-not $SystemOnly) {
     $layout = Get-MinecraftLayout -ExtraMods $ModsPath
     Invoke-MinecraftChecks -Roots $layout.Roots
     Invoke-LauncherArgsCheck -Roots $layout.Roots
+    Invoke-CrashRecordCheck -Roots $layout.Roots
     $modOut = Invoke-ModsScan -Layout $layout
     if ($modOut) { Show-ModsReport -Out $modOut }
 }

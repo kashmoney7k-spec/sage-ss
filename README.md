@@ -22,11 +22,14 @@ It is read-only. It does not change, delete or upload anything.
 - Programs that were run: UserAssist, MUI cache and AppCompat store (shows cheat programs that were started, with the last run time, even if the file was deleted later)
 - Browser history and downloads (Chrome, Edge, Brave, Vivaldi, Chromium, Firefox): cheat sites and cheat file downloads
 - Hosts file and DNS cache: cheat website names
-- Defender exclusions: cheat-named paths or programs Defender was told to ignore
+- Defender exclusions: cheat-named paths or programs Defender was told to ignore; Defender threat history (earlier HackTool / cheat detections)
 - Archives (zip / jar / mrpack) in Desktop, Downloads and Documents: cheat file names inside the archive
 - WMI event subscriptions (hidden auto-start)
 - Jump lists and Recent shortcuts: paths of files opened from Explorer / the taskbar, plus the RecentDocs registry key
 - Run dialog (Win+R) and typed Explorer paths: cheat names and risky commands (Java agent, inject, jar)
+- File dialog history (`ComDlg32`): files picked in open / save boxes
+- Browser bookmarks (Chrome, Edge, Brave, Vivaldi, Chromium)
+- Crash reports: Windows Error Reporting archive / queue, crash dumps, Minecraft `crash-reports`
 - Running processes and Java: `-javaagent`, `-agentpath`, `-noverify`, `--gameDir`, `--version`
 - Injected clients in the running game: DLL modules loaded into the Java process, and all class names loaded inside the game (jcmd), so a client that is injected with no mod jar is still found
 
@@ -36,6 +39,7 @@ It is read-only. It does not change, delete or upload anything.
 - Cheat client folders, cheat config names, cheat keywords in `latest.log` / `debug.log` and in older logs from the last 8 sessions
 - In-game `command_history.txt`: cheat names and cheat-client dot-commands (lines that start with `.`)
 - Launcher settings (`launcher_profiles.json`, Prism / MultiMC `instance.cfg`, Modrinth `profile.json`): cheat keywords and `-javaagent` / `-agentlib` / `-agentpath` Java arguments
+- Deep file sweep: jar / exe / dll files anywhere in the Minecraft folder (depth 4) outside mods, versions and libraries
 - `versions`: cheat client versions, non-standard `mainClass`, version jars compared with the official Mojang client hash (real vanilla jars are skipped)
 - Mods: SHA-1 lookup on Modrinth and Megabase, SHA-512 forgery check, deep scan of each unknown jar:
   - cheat client names (including Prestige / Prestige Launcher, NeuroClient, Rise Client) and 170+ cheat module names (case and fullwidth Unicode proof, e.g. `ＡｕｔｏＴｏｔｅｍ`)
