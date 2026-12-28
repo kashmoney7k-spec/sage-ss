@@ -54,7 +54,7 @@ It is read-only. It does not change or delete anything. With `-Pin` it also send
 
 Every scan needs a one-time code from staff.
 
-1. Staff open the dashboard: https://sage.sagess.workers.dev (staff key, kept on the staff PC).
+1. Staff open the dashboard: https://sage.sagess.workers.dev/staff (staff key, kept on the staff PC). Website: https://sage.sagess.workers.dev
 2. Press **Create PIN** and add the player's name.
 3. Send the player the command line the dashboard shows. It has `-Pin CODE` at the end.
 4. The player pastes it in Command Prompt. The scan runs and sends the report to the dashboard.

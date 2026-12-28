@@ -7,6 +7,7 @@
 const SITE_URL = 'https://sage.sagess.workers.dev';
 const SCAN_URL = SITE_URL + '/SageSS.ps1';
 const RAW_SCRIPT_URL = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1';
+const RAW_SITE_URL = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/docs/index.html';
 const PIN_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const PIN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const REPORT_MAX_CHARS = 1000000;
@@ -78,6 +79,14 @@ async function handle(request, env) {
   const path = url.pathname;
 
   if (path === '/' && request.method === 'GET') {
+    // Public website page. The page source lives in docs/index.html in the repo.
+    try {
+      const up = await fetch(RAW_SITE_URL, { cf: { cacheTtl: 60, cacheEverything: true } });
+      if (up.ok) return new Response(await up.text(), { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+    } catch (e) { }
+    return new Response('<!doctype html><title>SageSS</title><p>SageSS is online. The page did not load. Try again in a minute.</p>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+  }
+  if ((path === '/staff' || path === '/staff/') && request.method === 'GET') {
     return new Response(DASHBOARD_HTML.split('__SCAN_URL__').join(SCAN_URL), { headers: { 'content-type': 'text/html; charset=utf-8' } });
   }
   if (path === '/SageSS.ps1' && request.method === 'GET') {
