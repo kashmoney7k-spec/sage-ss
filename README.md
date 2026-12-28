@@ -54,6 +54,8 @@ It is read-only. It does not change or delete anything. With `-Pin` it also send
 
 Each PC gets 1 free scan with a free player login. Staff scans need a one-time code from staff.
 
+Privacy: the tool removes personal info (Windows user name, PC name, user folder paths, IP addresses, MAC addresses, email addresses) from the report before it is saved or sent. The server removes it again. The dashboard shows only the player login name, the verdict and the findings. The server does not store IP addresses.
+
 1. Staff open the dashboard: https://sage.sagess.workers.dev/staff (staff key, kept on the staff PC). Website: https://sage.sagess.workers.dev
 2. Press **Create PIN** and add the player's name.
 3. Send the player the command line the dashboard shows. It has `-Pin CODE` at the end.

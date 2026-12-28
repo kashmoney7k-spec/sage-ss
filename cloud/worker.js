@@ -109,6 +109,27 @@ async function hashPassword(pw, saltHex) {
   return bytesToHex(new Uint8Array(bits));
 }
 
+function escapeRegex(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+function scrubReport(report, pc, user) {
+  // Remove personal info from a report before it is stored or shown: names, paths, IPs, emails.
+  let t = String(report || '');
+  const full = String(user || '').trim();
+  const uname = full.split('\\').pop();
+  const dom = full.split('\\')[0];
+  [full, pc, dom, uname].forEach(function (n) {
+    const v = String(n || '').trim();
+    if (v.length >= 3) t = t.replace(new RegExp('(?<![A-Za-z0-9_])' + escapeRegex(v) + '(?![A-Za-z0-9_])', 'gi'), '[hidden]');
+  });
+  t = t.replace(/([A-Za-z]:\\Users\\)[^\\\s"'<>|]+/gi, '$1[user]');
+  t = t.replace(/\bUsers\\[^\\\s"'<>|]+/gi, 'Users\\[user]');
+  t = t.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]');
+  t = t.replace(/\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b/g, '[mac]');
+  t = t.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '[ip]');
+  t = t.replace(/(?<![\w:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4})*::(?:[0-9A-Fa-f]{0,4}:?){0,7}(?![\w:])/g, '[ip]');
+  return t;
+}
+
 function cleanUsername(v) {
   return String(v || '').trim().toLowerCase();
 }
@@ -207,7 +228,7 @@ async function handle(request, env) {
     if (!row) return json({ error: 'PIN not found. Ask staff for a new PIN.' }, 404);
     if (row.uploaded_at) return json({ error: 'This PIN was already used. Ask staff for a new PIN.' }, 409);
     if ((Date.now() - Date.parse(row.created_at)) > PIN_MAX_AGE_MS) return json({ error: 'This PIN is too old. Ask staff for a new PIN.' }, 410);
-    const report = typeof body.report === 'string' ? body.report : '';
+    const report = scrubReport(typeof body.report === 'string' ? body.report : '', body.pc, body.user);
     if (!report || report.length > REPORT_MAX_CHARS) return json({ error: 'Report is empty or too large' }, 400);
     let verdict = String(body.verdict || '');
     if (VERDICTS.indexOf(verdict) < 0) verdict = 'NEEDS MANUAL REVIEW';
@@ -217,7 +238,7 @@ async function handle(request, env) {
     const now = new Date().toISOString();
     const res = await env.DB.prepare(
       'UPDATE scans SET report = ?, uploaded_at = ?, verdict = ?, highs = ?, warns = ?, pc = ?, username = ?, scanner_version = ?, ip = ? WHERE pin = ? AND uploaded_at IS NULL'
-    ).bind(report, now, verdict, highs, warns, cut(body.pc, 80), cut(body.user, 120), cut(body.version, 20), cut(request.headers.get('cf-connecting-ip') || '', 60), pin).run();
+    ).bind(report, now, verdict, highs, warns, '', '', cut(body.version, 20), '', pin).run();
     if (res && res.meta && res.meta.changes === 0) return json({ error: 'This PIN was already used. Ask staff for a new PIN.' }, 409);
     return json({ ok: true });
   }
@@ -273,7 +294,7 @@ async function handle(request, env) {
     if (!player) return json({ error: 'Wrong player token. Log in on the website again.' }, 401);
     const mid = cleanMid(body.mid);
     if (!mid) return json({ error: 'Bad PC id' }, 400);
-    const report = typeof body.report === 'string' ? body.report : '';
+    const report = scrubReport(typeof body.report === 'string' ? body.report : '', body.pc, body.user);
     if (!report || report.length > REPORT_MAX_CHARS) return json({ error: 'Report is empty or too large' }, 400);
     let verdict = String(body.verdict || '');
     if (VERDICTS.indexOf(verdict) < 0) verdict = 'NEEDS MANUAL REVIEW';
@@ -286,7 +307,7 @@ async function handle(request, env) {
     try {
       await env.DB.prepare(
         'INSERT INTO free_scans (mid, used_at, verdict, highs, warns, pc, username, player, scanner_version, ip, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      ).bind(mid, now, verdict, highs, warns, cut(body.pc, 80), cut(body.user, 120), player.username, cut(body.version, 20), cut(request.headers.get('cf-connecting-ip') || '', 60), report).run();
+      ).bind(mid, now, verdict, highs, warns, '', '', player.username, cut(body.version, 20), '', report).run();
     } catch (e) {
       return json({ error: 'This PC already used its free scan. Ask staff for a scan code.' }, 409);
     }
@@ -301,7 +322,7 @@ async function handle(request, env) {
   if (path === '/api/me' && request.method === 'GET') return json({ role: full ? 'full' : 'view' });
 
   if (path === '/api/pins' && request.method === 'GET') {
-    const all = await env.DB.prepare('SELECT pin, note, created_at, uploaded_at, verdict, highs, warns, pc, username, scanner_version FROM scans ORDER BY created_at DESC LIMIT 300').all();
+    const all = await env.DB.prepare('SELECT pin, note, created_at, uploaded_at, verdict, highs, warns, scanner_version FROM scans ORDER BY created_at DESC LIMIT 300').all();
     return json({ scans: all.results || [] });
   }
 
@@ -309,11 +330,14 @@ async function handle(request, env) {
     const pin = cleanPin(url.searchParams.get('pin'));
     const row = await env.DB.prepare('SELECT * FROM scans WHERE pin = ?').bind(pin).first();
     if (!row) return json({ error: 'Scan not found' }, 404);
+    // Never send personal info to the dashboard.
+    row.ip = ''; row.pc = ''; row.username = '';
+    row.report = scrubReport(row.report || '', '', '');
     return json({ scan: row });
   }
 
   if (path === '/api/free-list' && request.method === 'GET') {
-    const all = await env.DB.prepare('SELECT mid, used_at, verdict, highs, warns, pc, username, player, scanner_version FROM free_scans ORDER BY used_at DESC LIMIT 300').all();
+    const all = await env.DB.prepare('SELECT mid, used_at, verdict, highs, warns, player, scanner_version FROM free_scans ORDER BY used_at DESC LIMIT 300').all();
     return json({ scans: all.results || [] });
   }
 
@@ -322,6 +346,9 @@ async function handle(request, env) {
     if (!mid) return json({ error: 'Scan not found' }, 404);
     const row = await env.DB.prepare('SELECT * FROM free_scans WHERE mid = ?').bind(mid).first();
     if (!row) return json({ error: 'Scan not found' }, 404);
+    // Never send personal info to the dashboard.
+    row.ip = ''; row.pc = ''; row.username = '';
+    row.report = scrubReport(row.report || '', '', '');
     return json({ scan: row });
   }
 
@@ -413,7 +440,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
   .mono { font-family: Consolas, ui-monospace, monospace; font-weight: 600; letter-spacing: 1px; }
   td.num { text-align: right; }
   #topbar { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-bottom: 12px; color: #8b97a8; font-size: 13px; }
-  @media (max-width: 640px) { th:nth-child(3), td:nth-child(3) { display: none; } }
+  @media (max-width: 640px) { th:nth-child(4), td:nth-child(4) { display: none; } }
 </style>
 </head>
 <body>
@@ -445,7 +472,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
     <div id="list"></div>
   </section>
   <section class="card">
-    <div class="row space"><h2>Free scans <span style="font-size:13px;color:#8b97a8;font-weight:500">(1 per PC, no code)</span></h2></div>
+    <div class="row space"><h2>Free scans <span style="font-size:13px;color:#8b97a8;font-weight:500">(1 per PC, player login)</span></h2></div>
     <p id="freeMsg"></p>
     <div id="freeList"></div>
   </section>
@@ -504,9 +531,9 @@ function loadFree() {
     $('freeMsg').textContent = scans.length ? '' : 'No free scans yet.';
     var h = '';
     if (scans.length) {
-      h += '<table><thead><tr><th>Player</th><th>PC</th><th>Windows user</th><th>When</th><th>Status</th><th class="num">High</th><th class="num">Warn</th><th></th></tr></thead><tbody>';
+      h += '<table><thead><tr><th>Player</th><th>When</th><th>Status</th><th class="num">High</th><th class="num">Warn</th><th></th></tr></thead><tbody>';
       scans.forEach(function (s) {
-        h += '<tr><td>' + esc(s.player || '-') + '</td><td>' + esc(s.pc || '-') + '</td><td>' + esc(s.username || '-') + '</td><td>' + esc(fmtTime(s.used_at)) + '</td><td>' + freeBadge(s) + '</td><td class="num">' + (s.highs == null ? '-' : s.highs) + '</td><td class="num">' + (s.warns == null ? '-' : s.warns) + '</td><td><button class="small" data-fmid="' + esc(s.mid) + '">View report</button>' + (role === 'full' ? ' <button class="ghost small" data-freset="' + esc(s.mid) + '">Reset</button>' : '') + '</td></tr>';
+        h += '<tr><td>' + esc(s.player || '-') + '</td><td>' + esc(fmtTime(s.used_at)) + '</td><td>' + freeBadge(s) + '</td><td class="num">' + (s.highs == null ? '-' : s.highs) + '</td><td class="num">' + (s.warns == null ? '-' : s.warns) + '</td><td><button class="small" data-fmid="' + esc(s.mid) + '">View report</button>' + (role === 'full' ? ' <button class="ghost small" data-freset="' + esc(s.mid) + '">Reset</button>' : '') + '</td></tr>';
       });
       h += '</tbody></table>';
     }
@@ -532,8 +559,8 @@ function openFreeReport(mid) {
   $('reportMeta').innerHTML = '';
   api('/api/free-report?mid=' + encodeURIComponent(mid)).then(function (d) {
     var s = d.scan;
-    $('reportTitle').textContent = 'Free scan ' + (s.pc || '') + (s.username ? ' - ' + s.username : '');
-    $('reportMeta').innerHTML = '<p>' + freeBadge(s) + ' &nbsp; High: ' + (s.highs == null ? '-' : s.highs) + ' &nbsp; Warn: ' + (s.warns == null ? '-' : s.warns) + ' &nbsp; Player: ' + esc(s.player || '-') + ' &nbsp; PC: ' + esc(s.pc || '-') + ' &nbsp; User: ' + esc(s.username || '-') + ' &nbsp; Scanner: ' + esc(s.scanner_version || '-') + ' &nbsp; Sent: ' + esc(fmtTime(s.used_at)) + '</p>';
+    $('reportTitle').textContent = 'Free scan ' + String(s.mid).slice(0, 8);
+    $('reportMeta').innerHTML = '<p>' + freeBadge(s) + ' &nbsp; High: ' + (s.highs == null ? '-' : s.highs) + ' &nbsp; Warn: ' + (s.warns == null ? '-' : s.warns) + ' &nbsp; Player: ' + esc(s.player || '-') + ' &nbsp; Scanner: ' + esc(s.scanner_version || '-') + ' &nbsp; Sent: ' + esc(fmtTime(s.used_at)) + '</p>';
     $('reportText').textContent = s.report || '';
     $('reportCard').scrollIntoView({ behavior: 'smooth' });
   }).catch(function (e) { $('reportText').textContent = e.message; });
@@ -575,7 +602,7 @@ function openReport(pin) {
   api('/api/report?pin=' + encodeURIComponent(pin)).then(function (d) {
     var s = d.scan;
     $('reportTitle').textContent = 'Report ' + s.pin + (s.note ? ' - ' + s.note : '');
-    $('reportMeta').innerHTML = '<p>' + badge(s) + ' &nbsp; High: ' + (s.highs == null ? '-' : s.highs) + ' &nbsp; Warn: ' + (s.warns == null ? '-' : s.warns) + ' &nbsp; PC: ' + esc(s.pc || '-') + ' &nbsp; User: ' + esc(s.username || '-') + ' &nbsp; Scanner: ' + esc(s.scanner_version || '-') + ' &nbsp; Sent: ' + esc(fmtTime(s.uploaded_at)) + '</p>';
+    $('reportMeta').innerHTML = '<p>' + badge(s) + ' &nbsp; High: ' + (s.highs == null ? '-' : s.highs) + ' &nbsp; Warn: ' + (s.warns == null ? '-' : s.warns) + ' &nbsp; Scanner: ' + esc(s.scanner_version || '-') + ' &nbsp; Sent: ' + esc(fmtTime(s.uploaded_at)) + '</p>';
     $('reportText').textContent = s.report || '';
     $('reportCard').scrollIntoView({ behavior: 'smooth' });
   }).catch(function (e) { $('reportText').textContent = e.message; });

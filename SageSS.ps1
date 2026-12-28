@@ -16,7 +16,7 @@ param(
     [string]$Token = ''
 )
 
-$script:Version = '1.11.0'
+$script:Version = '1.12.0'
 $script:SelfUrl = 'https://sage.sagess.workers.dev/SageSS.ps1'
 # Staff dashboard server for -Pin mode.
 $script:PinServer = 'https://sage.sagess.workers.dev'
@@ -36,21 +36,41 @@ $script:Report = [System.Collections.Generic.List[string]]::new()
 $script:Findings = [System.Collections.Generic.List[object]]::new()
 $script:Stats = @{ Bad = 0; Warn = 0; Info = 0; Ok = 0 }
 
+function Protect-ReportText {
+    # Remove personal info before a report line is saved or sent: names, paths, IPs, emails.
+    param([string]$Text)
+    if (-not $Text) { return $Text }
+    $t = $Text
+    foreach ($n in @(("$env:USERDOMAIN\$env:USERNAME"), $env:COMPUTERNAME, $env:USERDOMAIN, $env:USERNAME)) {
+        $v = ([string]$n).Trim()
+        if ($v.Length -ge 3) { $t = [regex]::Replace($t, '(?<![A-Za-z0-9_])' + [regex]::Escape($v) + '(?![A-Za-z0-9_])', '[hidden]', 'IgnoreCase') }
+    }
+    $t = [regex]::Replace($t, '(?i)([A-Za-z]:\\Users\\)[^\\\s"''<>|]+', '${1}[user]')
+    $t = [regex]::Replace($t, '(?i)\bUsers\\[^\\\s"''<>|]+', 'Users\[user]')
+    $t = [regex]::Replace($t, '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '[email]')
+    $t = [regex]::Replace($t, '\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b', '[mac]')
+    $t = [regex]::Replace($t, '\b(?:\d{1,3}\.){3}\d{1,3}\b', '[ip]')
+    $t = [regex]::Replace($t, '(?<![\w:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4})*::(?:[0-9A-Fa-f]{0,4}:?){0,7}(?![\w:])', '[ip]')
+    return $t
+}
+
 function Add-ReportLine {
     param([string]$Line = '')
-    [void]$script:Report.Add($Line)
+    [void]$script:Report.Add((Protect-ReportText $Line))
 }
 
 function Out-Line {
     param([Parameter(Position = 0)][string]$Text = '', [ConsoleColor]$Color = [ConsoleColor]::Gray)
-    Write-Host $Text -ForegroundColor $Color
-    Add-ReportLine $Text
+    $safe = Protect-ReportText $Text
+    Write-Host $safe -ForegroundColor $Color
+    Add-ReportLine $safe
 }
 
 function Out-Bold {
     param([Parameter(Position = 0)][string]$Text = '', [ConsoleColor]$Color = [ConsoleColor]::White, [ConsoleColor]$Back = [ConsoleColor]::Red)
-    Write-Host $Text -ForegroundColor $Color -BackgroundColor $Back
-    Add-ReportLine $Text
+    $safe = Protect-ReportText $Text
+    Write-Host $safe -ForegroundColor $Color -BackgroundColor $Back
+    Add-ReportLine $safe
 }
 
 function Add-Finding {
@@ -564,7 +584,7 @@ function Invoke-SystemInfo {
         $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
         $boot = $os.LastBootUpTime
         $up = (Get-Date) - $boot
-        Out-Line ("  Computer : {0}   User: {1}" -f $env:COMPUTERNAME, "$env:USERDOMAIN\$env:USERNAME") -Color 'White'
+        Out-Line '  Computer : [hidden]   User: [hidden]' -Color 'White'
         Out-Line ("  Windows  : {0} (build {1})" -f $os.Caption, $os.BuildNumber) -Color 'White'
         Out-Line ("  Booted   : {0}  (uptime {1}d {2:D2}:{3:D2}:{4:D2})" -f $boot.ToString('yyyy-MM-dd HH:mm:ss'), $up.Days, $up.Hours, $up.Minutes, $up.Seconds) -Color 'White'
         if ($up.TotalMinutes -lt 10) {
@@ -3043,7 +3063,7 @@ function Show-Banner {
     Out-Line '  Checks system tampering, mods, versions and running Java.' -Color 'DarkCyan'
     Out-Line ("  Version {0}   |   Read-only: nothing on this PC is changed" -f $script:Version) -Color 'DarkGray'
     Out-Line $line -Color 'DarkCyan'
-    Out-Line ("  PC: {0}   User: {1}" -f $env:COMPUTERNAME, "$env:USERDOMAIN\$env:USERNAME") -Color 'White'
+    Out-Line '  PC name and Windows user: hidden (not saved, not sent)' -Color 'White'
     $adm = if ($script:IsAdmin) { 'yes' } else { 'no (limited checks)' }
     Out-Line ("  Time: {0}   Admin: {1}" -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $adm) -Color 'White'
     if (-not $script:IsAdmin) { Out-Line '  [ i] Security log and Prefetch checks work best in an admin window.' -Color 'Yellow' }
@@ -3095,12 +3115,10 @@ function Send-PinReport {
     param([string]$ScanPin, [string]$ReportText, [string]$Verdict, [int]$Highs, [int]$Warns)
     $payload = @{
         pin = $ScanPin
-        report = $ReportText
+        report = (Protect-ReportText $ReportText)
         verdict = $Verdict
         highs = $Highs
         warns = $Warns
-        pc = $env:COMPUTERNAME
-        user = "$env:USERDOMAIN\$env:USERNAME"
         version = $script:Version
     }
     $body = $payload | ConvertTo-Json -Depth 3 -Compress
@@ -3144,12 +3162,10 @@ function Send-FreeReport {
     $payload = @{
         mid = $Mid
         token = $PlayerToken
-        report = $ReportText
+        report = (Protect-ReportText $ReportText)
         verdict = $Verdict
         highs = $Highs
         warns = $Warns
-        pc = $env:COMPUTERNAME
-        user = "$env:USERDOMAIN\$env:USERNAME"
         version = $script:Version
     }
     $body = $payload | ConvertTo-Json -Depth 3 -Compress
@@ -3350,9 +3366,10 @@ if (-not $NoReport) {
         Add-ReportLine ("Report created: {0}" -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))
         Add-ReportLine 'This tool gives evidence, not proof. Review flagged items by hand.'
         Set-Content -LiteralPath $rpath -Value $script:Report -Encoding UTF8 -ErrorAction Stop
-        Out-Line ''
-        Out-Line ("  Report saved: {0}" -f $rpath) -Color 'Cyan'
-        Out-Line '  Send this file to staff. It has the full scan result.' -Color 'DarkGray'
+        # Show the real save path to the player only. It is not added to the report.
+        Write-Host ''
+        Write-Host ("  Report saved: {0}" -f $rpath) -ForegroundColor Cyan
+        Write-Host '  Send this file to staff if the scan cannot upload. Personal info is already removed from it.' -ForegroundColor DarkGray
     } catch {
         Out-Line ("  Could not save report: {0}" -f $_.Exception.Message) -Color 'Yellow'
     }
