@@ -7,7 +7,7 @@
 const SITE_URL = 'https://sage.sagess.workers.dev';
 const SCAN_URL = SITE_URL + '/SageSS.ps1';
 const RAW_SCRIPT_URL = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1';
-const RAW_SITE_URL = 'https://cdn.jsdelivr.net/gh/kashmoney7k-spec/sage-ss@main/docs/index.html';
+const RAW_SITE_URL = 'https://cdn.jsdelivr.net/gh/kashmoney7k-spec/sage-ss@da298852f7751a3bfe958b7396443b7992dfbe1b/docs/index.html';
 const PIN_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const PIN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const REPORT_MAX_CHARS = 1000000;
