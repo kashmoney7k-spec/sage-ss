@@ -107,12 +107,16 @@
   <div class="wrap">
     <span class="pill"><b>Free</b> &middot; one PowerShell script &middot; read-only</span>
     <h1>Find the cheat on a player's PC. <em>Show the proof.</em></h1>
-    <p class="lead">SageSS is a screenshare scanner for Minecraft server staff. The player pastes one line in Command Prompt. The scan checks the PC for cheat mods, cheat clients, injection and the traces they leave, then prints a clear verdict.</p>
+    <p class="lead">SageSS is a screenshare scanner for Minecraft server staff. Staff make a one-time code. The player pastes the scan line in Command Prompt. The scan checks the PC for cheat mods, cheat clients, injection and the traces they leave, then sends the report to the staff dashboard.</p>
     <div class="cmdbox"><code id="cmd">powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Expression (Invoke-RestMethod 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1')"</code></div>
     <div class="row">
       <button class="btn btn-primary" id="copyBtn">Copy command</button>
       <a class="btn btn-ghost" href="https://github.com/kashmoney7k-spec/sage-ss" target="_blank" rel="noopener">View source</a>
       <span class="copied" id="copied"></span>
+    </div>
+    <div class="row" style="margin-top: 14px;">
+      <a class="btn btn-primary" href="https://sagess.kashmoney7k.workers.dev">Open staff dashboard</a>
+      <span style="color: var(--muted); font-size: 13px;">Staff key needed. Your scan line is made in the dashboard.</span>
     </div>
     <small>Windows 10 / 11. Windows PowerShell 5.1 or PowerShell 7. Nothing on the PC is changed or deleted.</small>
   </div>
@@ -162,8 +166,8 @@
     <h2>How a screenshare works</h2>
     <p class="sub">Four steps. No install. No files to download by hand.</p>
     <div class="steps">
-      <div class="step"><h3>Player opens Command Prompt</h3><p>Windows key, type <b>cmd</b>, press Enter.</p></div>
-      <div class="step"><h3>Player pastes the line</h3><p>The scan starts. It asks for admin rights in a new window.</p></div>
+      <div class="step"><h3>Staff make a code</h3><p>Open the dashboard, press Create PIN, send the player the scan line.</p></div>
+      <div class="step"><h3>Player pastes the line in cmd</h3><p>Windows key, type <b>cmd</b>, press Enter, paste the line. The scan starts and asks for admin rights.</p></div>
       <div class="step"><h3>Scan runs</h3><p>About 40 seconds. It reads traces and prints findings in bold red.</p></div>
       <div class="step"><h3>Staff review the report</h3><p>Full report on the Desktop, or sent to the staff dashboard with a PIN.</p></div>
     </div>
@@ -173,7 +177,7 @@
 <section id="pin">
   <div class="wrap">
     <h2>Staff PIN mode</h2>
-    <p class="sub">Like Ocean: staff make a PIN, the player runs the scan with it, and the report arrives on the staff dashboard.</p>
+    <p class="sub">Like Ocean: staff make a PIN, the player runs the scan with it, and the report arrives on the staff dashboard. Every scan needs a valid code. <a href="https://sagess.kashmoney7k.workers.dev">Open the dashboard</a>.</p>
     <div class="grid">
       <div class="card"><span class="tag t-blue">Staff</span><h3>Make a PIN</h3><p>Open the dashboard, type the staff key, and press Create PIN. Add the player's name.</p></div>
       <div class="card"><span class="tag t-blue">Player</span><h3>Run with the PIN</h3><p>Staff send one line with <code>-Pin CODE</code>. The player pastes it in Command Prompt. The PIN works once and expires after 7 days.</p></div>

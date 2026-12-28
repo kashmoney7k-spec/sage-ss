@@ -18,7 +18,7 @@ param(
 $script:Version = '1.9.0'
 $script:SelfUrl = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'
 # Staff dashboard server for -Pin mode. Fill in after deploy (workers.dev URL).
-$script:PinServer = ''
+$script:PinServer = 'https://sagess.kashmoney7k.workers.dev'
 if ($env:SAGESS_SERVER) { $script:PinServer = [string]$env:SAGESS_SERVER }
 $script:UserAgent = "SageSS/$($script:Version) (Minecraft screenshare analyzer)"
 
