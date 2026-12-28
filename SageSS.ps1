@@ -16,7 +16,7 @@ param(
     [string]$Token = ''
 )
 
-$script:Version = '1.12.0'
+$script:Version = '1.13.0'
 $script:SelfUrl = 'https://sage.sagess.workers.dev/SageSS.ps1'
 # Staff dashboard server for -Pin mode.
 $script:PinServer = 'https://sage.sagess.workers.dev'
@@ -244,7 +244,8 @@ $script:CheatClients = @(
     'DoomsdayClient', 'PrestigeClient',
     'Prestige', 'Prestige Launcher', 'PrestigeLauncher', 'Prestige-Injector',
     'prestigeclient.vip', 'prestigeclient.injector',
-    'NeuroClient', 'Rise Client', 'RiseClient'
+    'NeuroClient', 'Rise Client', 'RiseClient',
+    '198Macros', '198Macro', 'Macros198', '198m_patched'
 )
 
 # Cheat module names. Short names (under 6 characters) are matched only as whole
@@ -1079,7 +1080,8 @@ function Invoke-UserFolderCheck {
     $dataRoots = @(
         @{ Name = 'LocalAppData'; Path = $env:LOCALAPPDATA },
         @{ Name = 'AppData'; Path = $env:APPDATA },
-        @{ Name = 'Temp'; Path = $env:TEMP }
+        @{ Name = 'Temp'; Path = $env:TEMP },
+        @{ Name = 'User profile'; Path = $env:USERPROFILE }
     )
     foreach ($dr in $dataRoots) {
         $dp = [string]$dr.Path
