@@ -260,6 +260,14 @@ async function handle(request, env) {
     return json({ ok: true });
   }
 
+  if (path === '/api/free-scan' && request.method === 'DELETE') {
+    // Staff can reset a PC so it gets its free scan again.
+    const mid = cleanMid(url.searchParams.get('mid'));
+    if (!mid) return json({ error: 'Bad PC id' }, 400);
+    await env.DB.prepare('DELETE FROM free_scans WHERE mid = ?').bind(mid).run();
+    return json({ ok: true });
+  }
+
   return json({ error: 'Not found' }, 404);
 }
 
@@ -408,13 +416,19 @@ function loadFree() {
     if (scans.length) {
       h += '<table><thead><tr><th>PC ID</th><th>PC</th><th>User</th><th>When</th><th>Status</th><th class="num">High</th><th class="num">Warn</th><th></th></tr></thead><tbody>';
       scans.forEach(function (s) {
-        h += '<tr><td class="mono">' + esc(String(s.mid || '').slice(0, 8)) + '</td><td>' + esc(s.pc || '-') + '</td><td>' + esc(s.username || '-') + '</td><td>' + esc(fmtTime(s.used_at)) + '</td><td>' + freeBadge(s) + '</td><td class="num">' + (s.highs == null ? '-' : s.highs) + '</td><td class="num">' + (s.warns == null ? '-' : s.warns) + '</td><td><button class="small" data-fmid="' + esc(s.mid) + '">View report</button></td></tr>';
+        h += '<tr><td class="mono">' + esc(String(s.mid || '').slice(0, 8)) + '</td><td>' + esc(s.pc || '-') + '</td><td>' + esc(s.username || '-') + '</td><td>' + esc(fmtTime(s.used_at)) + '</td><td>' + freeBadge(s) + '</td><td class="num">' + (s.highs == null ? '-' : s.highs) + '</td><td class="num">' + (s.warns == null ? '-' : s.warns) + '</td><td><button class="small" data-fmid="' + esc(s.mid) + '">View report</button>' + (role === 'full' ? ' <button class="ghost small" data-freset="' + esc(s.mid) + '">Reset</button>' : '') + '</td></tr>';
       });
       h += '</tbody></table>';
     }
     $('freeList').innerHTML = h;
     Array.prototype.forEach.call($('freeList').querySelectorAll('button[data-fmid]'), function (b) {
       b.onclick = function () { openFreeReport(b.getAttribute('data-fmid')); };
+    });
+    Array.prototype.forEach.call($('freeList').querySelectorAll('button[data-freset]'), function (b) {
+      b.onclick = function () {
+        if (!confirm('Reset this PC? It can run its free scan again.')) return;
+        api('/api/free-scan?mid=' + encodeURIComponent(b.getAttribute('data-freset')), { method: 'DELETE' }).then(function () { loadFree(); }, function (e) { $('freeMsg').textContent = e.message; });
+      };
     });
   }).catch(function (e) {
     if (e.status === 401) showLogin('Wrong staff key.');

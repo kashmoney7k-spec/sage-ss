@@ -22,6 +22,7 @@ Small Cloudflare Worker + D1 database. It serves the staff dashboard and stores 
 | DELETE | `/api/pins?pin=CODE` | staff key | Delete a scan |
 | GET | `/api/free-list` | staff key | List free scans (no report text) |
 | GET | `/api/free-report?mid=ID` | staff key | Full report of one free scan |
+| DELETE | `/api/free-scan?mid=ID` | staff key | Reset a PC so it gets its free scan again |
 
 Staff key goes in the `x-staff-key` header.
 
