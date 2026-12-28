@@ -14,7 +14,7 @@ param(
     [string]$ReportPath = ''
 )
 
-$script:Version = '1.5.0'
+$script:Version = '1.6.0'
 $script:SelfUrl = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'
 $script:UserAgent = "SageSS/$($script:Version) (Minecraft screenshare analyzer)"
 
@@ -218,7 +218,8 @@ $script:CheatClients = @(
     'WalksyCrystalOptimizer', 'XenClient', 'FluxClient', 'PyroClient',
     'DoomsdayClient', 'PrestigeClient',
     'Prestige', 'Prestige Launcher', 'PrestigeLauncher', 'Prestige-Injector',
-    'prestigeclient.vip', 'prestigeclient.injector'
+    'prestigeclient.vip', 'prestigeclient.injector',
+    'NeuroClient', 'Rise Client', 'RiseClient'
 )
 
 # Cheat module names. Short names (under 6 characters) are matched only as whole
@@ -252,7 +253,12 @@ $script:CheatModules = @(
     'PopSwitch', 'FakeLag', 'PingSpoof', 'FakePing', 'FakeLatency',
     'SpoofRotation', 'PositionSpoof', 'GameSpeed', 'SpeedTimer',
     'FakeInv', 'FakePunch', 'Scaffold', 'Backtrack',
-    'FlyHack', 'PacketFly', 'BoatFly', 'AirJump', 'NoFall'
+    'FlyHack', 'PacketFly', 'BoatFly', 'AirJump', 'NoFall',
+    'JumpReset', 'AutoJumpReset', 'WindChargeMacro', 'AutoWindCharge',
+    'ChestAura', 'AutoChest', 'CrystalMacro', 'MaceAura', 'SpearAura',
+    'ShieldSwap', 'AutoShield', 'TotemPop', 'InvWalk', 'InventoryWalk',
+    'AutoLogin', 'FastMine', 'BridgeAssist', 'AutoBridge', 'ChatSpammer',
+    'AutoReconnect', 'AutoDodge'
 )
 
 # Exact folder names inside a .minecraft folder (lower case).
@@ -262,7 +268,8 @@ $script:CheatClientFolders = @(
     'konas', 'sugoi', 'huzuni', 'flux', 'sigma', 'astolfo', 'novoline',
     'tenacity', 'gamesense', 'vape', 'entropy', 'raven', 'skillclient',
     'wolfram', 'xen', 'pandora', 'hellion', 'gambleclient', 'chainlibs',
-    'prestige', 'prestige-client', 'prestigelauncher', 'vip.prestigeclient.injector'
+    'prestige', 'prestige-client', 'prestigelauncher', 'vip.prestigeclient.injector',
+    'neuroclient', 'riseclient', 'doomsdayclient', 'virel', 'dqrkis', 'walksy'
 )
 $script:BotFolders = @('baritone')
 
@@ -313,6 +320,7 @@ $script:SourceSites = @{
     'telegram.org' = 'Telegram'; 'telegram.me' = 'Telegram'; 't.me' = 'Telegram'
     'youtube.com' = 'YouTube'; 'youtu.be' = 'YouTube'; 'reddit.com' = 'Reddit'
     'archive.org' = 'Internet Archive'; 'prestigeclient.vip' = 'Prestige Client'
+    'riseclient.com' = 'Rise Client'; 'doomsdayclient.com' = 'Doomsday Client'; 'meteorclient.com' = 'Meteor Client'
 }
 
 $script:AllKeys = @($script:CheatClients + $script:CheatModules | Select-Object -Unique)
@@ -1304,11 +1312,13 @@ function Invoke-DefenderExclusionCheck {
 }
 
 function Invoke-ArchiveCheck {
-    Out-Section 'Archives in Desktop and Downloads'
+    Out-Section 'Archives in Desktop, Downloads and Documents'
     $dirs = @()
     $desk = [Environment]::GetFolderPath('Desktop')
     if ($desk) { $dirs += @{ Name = 'Desktop'; Path = $desk } }
     $dirs += @{ Name = 'Downloads'; Path = (Join-Path $env:USERPROFILE 'Downloads') }
+    $docs = [Environment]::GetFolderPath('MyDocuments')
+    if ($docs) { $dirs += @{ Name = 'Documents'; Path = $docs } }
     $checked = 0; $found = 0
     foreach ($d in $dirs) {
         $dp = [string]$d.Path
@@ -1355,6 +1365,184 @@ function Invoke-WmiPersistenceCheck {
         }
     } catch { }
     if ($n -eq 0) { Out-Line '  [ok] No WMI event subscriptions found' -Color 'Green' }
+}
+
+# ------------------------------------------- shell traces -----------------
+function Get-BinaryTextHits {
+    param([string]$Path, [int]$MaxBytes = 1048576)
+    $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    try {
+        $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+        try {
+            $len = [int][Math]::Min($fs.Length, [long]$MaxBytes)
+            if ($len -le 0) { return @() }
+            $buf = New-Object byte[] $len
+            $n = $fs.Read($buf, 0, $len)
+            if ($n -le 0) { return @() }
+            $u = [Text.Encoding]::Unicode.GetString($buf, 0, $n)
+            $a = [Text.Encoding]::ASCII.GetString($buf, 0, $n)
+            # Keep only readable runs so the keyword scan stays fast on big binary files.
+            $sb = [Text.StringBuilder]::new()
+            foreach ($src in @($u, $a)) {
+                foreach ($m in [regex]::Matches($src, '[A-Za-z0-9\\/._:\- ]{4,}')) {
+                    [void]$sb.Append($m.Value).Append("`n")
+                    if ($sb.Length -gt 500000) { break }
+                }
+                if ($sb.Length -gt 500000) { break }
+            }
+            if ($sb.Length -gt 0) {
+                foreach ($h in @(Get-AllHits $sb.ToString())) { [void]$set.Add($h) }
+            }
+        } finally { $fs.Dispose() }
+    } catch { }
+    return @($set)
+}
+
+function Invoke-JumpListCheck {
+    Out-Section 'Jump lists and Recent shortcuts'
+    $recent = Join-Path $env:APPDATA 'Microsoft\Windows\Recent'
+    $found = 0; $checked = 0
+    $jdirs = @(
+        @{ Name = 'Automatic jump lists'; Path = (Join-Path $recent 'AutomaticDestinations') },
+        @{ Name = 'Custom jump lists'; Path = (Join-Path $recent 'CustomDestinations') }
+    )
+    foreach ($jd in $jdirs) {
+        if (-not (Test-Path -LiteralPath $jd.Path)) { continue }
+        $files = @(Get-ChildItem -LiteralPath $jd.Path -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Length -lt 8MB } | Sort-Object LastWriteTime -Descending | Select-Object -First 60)
+        foreach ($f in $files) {
+            $checked++
+            $hits = @(Get-BinaryTextHits -Path $f.FullName)
+            if ($hits.Count -gt 0) {
+                $found++
+                Out-Finding Bad 'Jump lists' ("Cheat name inside {0} ({1})" -f $jd.Name, $f.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) ((Join-Cap @($hits | Sort-Object) 90) + "`n" + $f.Name)
+            }
+        }
+    }
+    # Recent shortcuts (.lnk): the file name is checked elsewhere; the path inside is checked here.
+    if (Test-Path -LiteralPath $recent) {
+        $lnks = @(Get-ChildItem -LiteralPath $recent -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq '.lnk' -and $_.Length -lt 2MB } | Sort-Object LastWriteTime -Descending | Select-Object -First 60)
+        foreach ($f in $lnks) {
+            $checked++
+            $hits = @(Get-BinaryTextHits -Path $f.FullName -MaxBytes 262144)
+            if ($hits.Count -gt 0) {
+                $found++
+                Out-Finding Warn 'Recent files' ("Recent shortcut points to a cheat file ({0})" -f $f.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) ((Join-Cap @($hits | Sort-Object) 90) + "`n" + $f.Name)
+            }
+        }
+    }
+    # RecentDocs registry key: names and paths of files opened from Explorer.
+    try {
+        $rd = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs'
+        if (Test-Path $rd) {
+            $keys = @(Get-ChildItem -Path $rd -ErrorAction SilentlyContinue) + @(Get-Item -Path $rd -ErrorAction SilentlyContinue)
+            foreach ($k in $keys) {
+                $props = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+                if (-not $props) { continue }
+                foreach ($p in $props.PSObject.Properties) {
+                    if ($p.Name -like 'PS*' -or $p.Name -eq 'MRUListEx') { continue }
+                    $txt = [string]$p.Name
+                    if ($p.Value -is [byte[]]) {
+                        try {
+                            $u = [Text.Encoding]::Unicode.GetString([byte[]]$p.Value)
+                            $i = $u.IndexOf([char]0)
+                            if ($i -ge 0) { $u = $u.Substring(0, $i) }
+                            $u = [regex]::Replace($u, '[\x00-\x1F]', '').Trim()
+                            if ($u) { $txt = $txt + ' -> ' + $u }
+                        } catch { }
+                    }
+                    $txt = [regex]::Replace($txt, '[\x00-\x1F]', '').Trim()
+                    if (Test-NameHits $txt) {
+                        $found++
+                        Out-Finding Bad 'RecentDocs' 'Cheat name in RecentDocs registry (file opened from Explorer)' (Truncate-Text $txt 140)
+                    }
+                }
+            }
+        }
+    } catch { }
+    if ($found -eq 0) { Out-Line ("  [ok] {0} jump list / recent shortcut file(s) checked, none match a cheat name" -f $checked) -Color 'Green' }
+}
+
+function Invoke-ShellTraceCheck {
+    Out-Section 'Run dialog and typed paths'
+    $stores = @(
+        @{ Name = 'Run dialog (Win+R)'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU' },
+        @{ Name = 'Typed Explorer paths'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths' }
+    )
+    foreach ($st in $stores) {
+        $cnt = 0
+        $entries = @()
+        try {
+            if (Test-Path $st.Path) {
+                $props = Get-ItemProperty -LiteralPath $st.Path -ErrorAction SilentlyContinue
+                if ($props) {
+                    foreach ($p in $props.PSObject.Properties) {
+                        if ($p.Name -like 'PS*' -or $p.Name -eq 'MRUList') { continue }
+                        $v = (([string]$p.Value).TrimEnd([char]1).Trim() -replace '\\1$', '').Trim()
+                        if (-not $v) { continue }
+                        $cnt++
+                        $entries += $v
+                        if (Test-NameHits $v) {
+                            Out-Finding Bad $st.Name ("Cheat name typed in {0}" -f $st.Name) (Truncate-Text $v 140)
+                        } elseif ($v -match '(?i)-javaagent|inject|powershell\s+-(enc|e)\b|\.jar\b') {
+                            Out-Finding Warn $st.Name ("Risky command typed in {0}" -f $st.Name) (Truncate-Text $v 140)
+                        }
+                    }
+                }
+            }
+        } catch { }
+        if ($cnt -eq 0) {
+            Out-Line ("  [ok] {0}: no saved entries" -f $st.Name) -Color 'DarkGray'
+        } else {
+            Out-Line ("  [ i] {0}: {1} saved entries" -f $st.Name, $cnt) -Color 'DarkGray'
+            foreach ($e in ($entries | Select-Object -First 6)) { Out-Line ("      {0}" -f (Truncate-Text $e 100)) -Color 'DarkGray' }
+        }
+    }
+}
+
+function Invoke-LauncherArgsCheck {
+    param($Roots)
+    Out-Section 'Minecraft launcher settings (Java arguments)'
+    $checked = 0; $found = 0
+    $seen = @{}
+    foreach ($r in @($Roots)) {
+        $root = [string]$r.Path
+        if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+        $cands = [System.Collections.Generic.List[string]]::new()
+        $cands.Add((Join-Path $root 'launcher_profiles.json'))
+        $cands.Add((Join-Path $root 'minecraftinstance.json'))
+        foreach ($sub in @('instances', 'profiles')) {
+            $sd = Join-Path $root $sub
+            if (-not (Test-Path -LiteralPath $sd)) { continue }
+            foreach ($inst in @(Get-ChildItem -LiteralPath $sd -Directory -ErrorAction SilentlyContinue)) {
+                $cands.Add((Join-Path $inst.FullName 'instance.cfg'))
+                $cands.Add((Join-Path $inst.FullName 'profile.json'))
+                $cands.Add((Join-Path $inst.FullName 'mmc-pack.json'))
+            }
+        }
+        foreach ($cf in $cands) {
+            if (-not (Test-Path -LiteralPath $cf)) { continue }
+            $key = $cf.ToLowerInvariant()
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            $checked++
+            try { $txt = Get-Content -LiteralPath $cf -Raw -ErrorAction Stop } catch { continue }
+            if (-not $txt -or $txt.Length -gt 2000000) { continue }
+            foreach ($m in @([regex]::Matches($txt, '(?i)-(?:javaagent|agentlib|agentpath)[^"\r\n]{0,160}'))) {
+                $found++
+                if ($found -le 8) {
+                    Out-Finding Bad 'Launcher args' ("Cheat-style Java agent in launcher settings: {0}" -f (Split-Path $cf -Leaf)) ((Truncate-Text $m.Value 140) + "`n" + $cf)
+                }
+            }
+            $hits = @(Get-AllHits $txt)
+            if ($hits.Count -gt 0) {
+                $found++
+                if ($found -le 8) {
+                    Out-Finding Warn 'Launcher args' ("Cheat keyword(s) in launcher settings: {0}" -f (Split-Path $cf -Leaf)) ((Join-Cap @($hits | Sort-Object) 90) + "`n" + $cf)
+                }
+            }
+        }
+    }
+    if ($found -eq 0) { Out-Line ("  [ok] {0} launcher setting file(s) checked, no cheat Java arguments" -f $checked) -Color 'Green' }
 }
 
 # --------------------------------------------------- processes and Java ----
@@ -1669,6 +1857,7 @@ function Get-MinecraftLayout {
 function Invoke-MinecraftChecks {
     param($Roots)
     Out-Section 'Minecraft installs, configs and logs'
+    if (-not $script:SeenCmdHist) { $script:SeenCmdHist = @{} }
     if ($Roots.Count -eq 0) {
         Out-Finding Info 'Minecraft' 'No Minecraft folder found' 'If Minecraft is somewhere else, pass -ModsPath to scan that folder.'
         return
@@ -1764,6 +1953,53 @@ function Invoke-MinecraftChecks {
                     Out-Line ("  [ok] {0}: no cheat keywords in the last {1} lines" -f $lname, $tail.Count) -Color 'DarkGray'
                 }
             } catch { }
+        }
+        # Older game logs: cheat names can stay in logs from earlier sessions.
+        $chist = Join-Path $root 'command_history.txt'
+        if ((Test-Path -LiteralPath $chist) -and -not $script:SeenCmdHist.ContainsKey($chist.ToLowerInvariant())) {
+            $script:SeenCmdHist[$chist.ToLowerInvariant()] = $true
+            try {
+                $clines = @(Get-Content -LiteralPath $chist -ErrorAction Stop | Where-Object { $_.Trim() })
+                $dot = @(); $chits = @()
+                foreach ($cl in $clines) {
+                    $ct = $cl.Trim()
+                    if (Test-NameHits $ct) { $chits += $ct }
+                    elseif ($ct -match '^\.[A-Za-z]') { $dot += $ct }
+                }
+                foreach ($h in ($chits | Select-Object -Unique | Select-Object -First 10)) {
+                    Out-Finding Bad 'Chat history' 'Cheat name in in-game command history (command_history.txt)' (Truncate-Text $h 140)
+                }
+                foreach ($h in ($dot | Select-Object -Unique | Select-Object -First 10)) {
+                    Out-Finding Warn 'Chat history' 'Dot-command in in-game command history (cheat client command)' (Truncate-Text $h 140)
+                }
+                if ($chits.Count -eq 0 -and $dot.Count -eq 0) { Out-Line ("  [ok] command_history.txt: {0} command(s), no cheat commands" -f $clines.Count) -Color 'DarkGray' }
+            } catch { }
+        }
+        # Older game logs: cheat names can stay in logs from earlier sessions.
+        if (Test-Path -LiteralPath $logDir) {
+            $oldLogs = @(Get-ChildItem -LiteralPath $logDir -File -Filter '*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'latest.log' -and $_.Name -ne 'debug.log' } | Sort-Object LastWriteTime -Descending | Select-Object -First 8)
+            $oldFound = 0
+            foreach ($ol in $oldLogs) {
+                try { $tail2 = @(Get-Content -LiteralPath $ol.FullName -Tail 1500 -ErrorAction Stop) } catch { continue }
+                $kw2 = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                $line2 = $null
+                foreach ($line in $tail2) {
+                    $t = $line
+                    if ($t.Length -gt 2000) { $t = $t.Substring(0, 2000) }
+                    $h = @(Get-AllHits $t)
+                    if ($h.Count -gt 0) {
+                        foreach ($x in $h) { [void]$kw2.Add($x) }
+                        if (-not $line2) { $line2 = Truncate-Text $line 150 }
+                    }
+                }
+                if ($kw2.Count -gt 0) {
+                    $oldFound++
+                    if ($oldFound -le 6) {
+                        Out-Finding Warn 'Logs' ("Cheat keyword(s) in old log {0} ({1}): {2}" -f $ol.Name, $ol.LastWriteTime.ToString('yyyy-MM-dd'), (Join-Cap @($kw2 | Sort-Object) 70)) $line2
+                    }
+                }
+            }
+            if ($oldFound -eq 0) { Out-Line ("  [ok] {0} older log file(s) checked, no cheat keywords" -f $oldLogs.Count) -Color 'DarkGray' }
         }
     }
 }
@@ -2738,6 +2974,8 @@ if (-not $ModsOnly) {
     Invoke-DefenderExclusionCheck
     Invoke-ArchiveCheck
     Invoke-WmiPersistenceCheck
+    Invoke-JumpListCheck
+    Invoke-ShellTraceCheck
     Invoke-ProcessChecks
 }
 
@@ -2745,6 +2983,7 @@ $layout = $null
 if (-not $SystemOnly) {
     $layout = Get-MinecraftLayout -ExtraMods $ModsPath
     Invoke-MinecraftChecks -Roots $layout.Roots
+    Invoke-LauncherArgsCheck -Roots $layout.Roots
     $modOut = Invoke-ModsScan -Layout $layout
     if ($modOut) { Show-ModsReport -Out $modOut }
 }
