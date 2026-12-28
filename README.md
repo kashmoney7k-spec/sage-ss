@@ -54,13 +54,13 @@ It is read-only. It does not change or delete anything. With `-Pin` it also send
 
 Every scan needs a one-time code from staff.
 
-1. Staff open the dashboard: https://sagess.kashmoney7k.workers.dev (staff key, kept on the staff PC).
+1. Staff open the dashboard: https://sage.sagess.workers.dev (staff key, kept on the staff PC).
 2. Press **Create PIN** and add the player's name.
 3. Send the player the command line the dashboard shows. It has `-Pin CODE` at the end.
 4. The player pastes it in Command Prompt. The scan runs and sends the report to the dashboard.
 
 ```bat
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'))) -Pin ABCD2345"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Invoke-RestMethod 'https://sage.sagess.workers.dev/SageSS.ps1'))) -Pin ABCD2345"
 ```
 
 Without a code, the tool stops and asks for one. A code works once and expires after 7 days.
@@ -78,7 +78,7 @@ Switches: `-ModsOnly`, `-SystemOnly`, `-NoReport`, `-NoElevate`, `-NoPause`, `-M
 ## PIN mode (like Ocean)
 
 - The player pastes the line in Command Prompt. The scanner checks the PIN, runs the scan, and sends the report to the dashboard.
-- The code server is `https://sagess.kashmoney7k.workers.dev` (Cloudflare Worker + D1). Code is in `cloud/worker.js`.
+- The code server is `https://sage.sagess.workers.dev` (Cloudflare Worker + D1). Code is in `cloud/worker.js`.
 - A PIN works once and expires after 7 days.
 - The dashboard shows the verdict (evidence found / needs review / no cheat evidence), the high and warning counts, and the full report.
 - The player sees that the report will be sent to staff. The report is saved on the Desktop too.

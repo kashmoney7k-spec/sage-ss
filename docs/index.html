@@ -98,7 +98,6 @@
       <a href="#how">How it works</a>
       <a href="#pin">Staff PIN</a>
       <a href="#faq">FAQ</a>
-      <a href="https://github.com/kashmoney7k-spec/sage-ss" target="_blank" rel="noopener">GitHub</a>
     </nav>
   </div>
 </header>
@@ -108,14 +107,14 @@
     <span class="pill"><b>Free</b> &middot; one PowerShell script &middot; read-only</span>
     <h1>Find the cheat on a player's PC. <em>Show the proof.</em></h1>
     <p class="lead">SageSS is a screenshare scanner for Minecraft server staff. Staff make a one-time code. The player pastes the scan line in Command Prompt. The scan checks the PC for cheat mods, cheat clients, injection and the traces they leave, then sends the report to the staff dashboard.</p>
-    <div class="cmdbox"><code id="cmd">powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Expression (Invoke-RestMethod 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1')"</code></div>
+    <div class="cmdbox"><code id="cmd">powershell -NoProfile -ExecutionPolicy Bypass -Command "&amp; ([scriptblock]::Create((Invoke-RestMethod 'https://sage.sagess.workers.dev/SageSS.ps1'))) -Pin ABCD2345"</code></div>
     <div class="row">
       <button class="btn btn-primary" id="copyBtn">Copy command</button>
-      <a class="btn btn-ghost" href="https://github.com/kashmoney7k-spec/sage-ss" target="_blank" rel="noopener">View source</a>
+      <a class="btn btn-ghost" href="https://sage.sagess.workers.dev/SageSS.ps1" target="_blank" rel="noopener">View the script</a>
       <span class="copied" id="copied"></span>
     </div>
     <div class="row" style="margin-top: 14px;">
-      <a class="btn btn-primary" href="https://sagess.kashmoney7k.workers.dev">Open staff dashboard</a>
+      <a class="btn btn-primary" href="https://sage.sagess.workers.dev">Open staff dashboard</a>
       <span style="color: var(--muted); font-size: 13px;">Staff key needed. Your scan line is made in the dashboard.</span>
     </div>
     <small>Windows 10 / 11. Windows PowerShell 5.1 or PowerShell 7. Nothing on the PC is changed or deleted.</small>
@@ -177,7 +176,7 @@
 <section id="pin">
   <div class="wrap">
     <h2>Staff PIN mode</h2>
-    <p class="sub">Like Ocean: staff make a PIN, the player runs the scan with it, and the report arrives on the staff dashboard. Every scan needs a valid code. <a href="https://sagess.kashmoney7k.workers.dev">Open the dashboard</a>.</p>
+    <p class="sub">Like Ocean: staff make a PIN, the player runs the scan with it, and the report arrives on the staff dashboard. Every scan needs a valid code. <a href="https://sage.sagess.workers.dev">Open the dashboard</a>.</p>
     <div class="grid">
       <div class="card"><span class="tag t-blue">Staff</span><h3>Make a PIN</h3><p>Open the dashboard, type the staff key, and press Create PIN. Add the player's name.</p></div>
       <div class="card"><span class="tag t-blue">Player</span><h3>Run with the PIN</h3><p>Staff send one line with <code>-Pin CODE</code>. The player pastes it in Command Prompt. The PIN works once and expires after 7 days.</p></div>
@@ -190,7 +189,7 @@
   <div class="wrap">
     <h2>Questions</h2>
     <div class="faq" style="margin-top: 24px;">
-      <div class="card"><h3>Is it free?</h3><p>Yes. The script and the server code are open on GitHub.</p></div>
+      <div class="card"><h3>Is it free?</h3><p>Yes. It is free to use.</p></div>
       <div class="card"><h3>Does it change the PC?</h3><p>No. It only reads. It does not delete, block or change anything. With a PIN it sends the report text to staff.</p></div>
       <div class="card"><h3>Is a finding proof?</h3><p>No. SageSS shows evidence and traces. Always check every flagged item by hand, and hear the player first.</p></div>
       <div class="card"><h3>What if the player deleted the cheat?</h3><p>Windows keeps records of what ran and which files were opened, so old files still show in Prefetch, caches, jump lists and crash reports.</p></div>
@@ -203,7 +202,7 @@
 <footer>
   <div class="wrap">
     <span>SageSS - Minecraft screenshare analyzer. Not affiliated with Mojang or Microsoft.</span>
-    <span><a href="https://github.com/kashmoney7k-spec/sage-ss" target="_blank" rel="noopener">Source on GitHub</a></span>
+    <span><a href="https://sage.sagess.workers.dev/SageSS.ps1" target="_blank" rel="noopener">The script</a></span>
   </div>
 </footer>
 

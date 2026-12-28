@@ -4,7 +4,9 @@
 //
 // Bindings: DB (D1 database), secret STAFF_KEY.
 
-const SCAN_URL = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1';
+const SITE_URL = 'https://sage.sagess.workers.dev';
+const SCAN_URL = SITE_URL + '/SageSS.ps1';
+const RAW_SCRIPT_URL = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1';
 const PIN_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const PIN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const REPORT_MAX_CHARS = 1000000;
@@ -77,6 +79,13 @@ async function handle(request, env) {
 
   if (path === '/' && request.method === 'GET') {
     return new Response(DASHBOARD_HTML.split('__SCAN_URL__').join(SCAN_URL), { headers: { 'content-type': 'text/html; charset=utf-8' } });
+  }
+  if (path === '/SageSS.ps1' && request.method === 'GET') {
+    // Serve the scanner from this site, so the player line has no GitHub username.
+    const upstream = await fetch(RAW_SCRIPT_URL, { cf: { cacheTtl: 60, cacheEverything: true } });
+    if (!upstream.ok) return new Response('# SageSS script is not available right now. Try again in a minute.\n', { status: 502, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+    const body = await upstream.text();
+    return new Response(body, { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
   }
   if (path === '/favicon.ico') return new Response(null, { status: 204 });
   if (!path.startsWith('/api/')) return json({ error: 'Not found' }, 404);
