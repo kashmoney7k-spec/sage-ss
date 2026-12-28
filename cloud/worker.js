@@ -69,9 +69,14 @@ function ensureSchema(env) {
   return schemaReady.get(db);
 }
 
-function isStaff(request, env) {
+function isFull(request, env) {
   if (!env.STAFF_KEY || env.STAFF_KEY.length < 8) return false;
   return safeEqual(request.headers.get('x-staff-key') || '', env.STAFF_KEY);
+}
+
+function isView(request, env) {
+  if (!env.VIEW_KEY || env.VIEW_KEY.length < 8) return false;
+  return safeEqual(request.headers.get('x-staff-key') || '', env.VIEW_KEY);
 }
 
 async function handle(request, env) {
@@ -137,13 +142,27 @@ async function handle(request, env) {
     return json({ ok: true });
   }
 
-  // Everything below needs the staff key.
-  if (!isStaff(request, env)) return json({ error: 'Wrong staff key' }, 401);
+  // Everything below needs the staff key (full) or the viewer key (read only).
+  const full = isFull(request, env);
+  const view = isView(request, env);
+  if (!full && !view) return json({ error: 'Wrong staff key' }, 401);
+
+  if (path === '/api/me' && request.method === 'GET') return json({ role: full ? 'full' : 'view' });
 
   if (path === '/api/pins' && request.method === 'GET') {
     const all = await env.DB.prepare('SELECT pin, note, created_at, uploaded_at, verdict, highs, warns, pc, username, scanner_version FROM scans ORDER BY created_at DESC LIMIT 300').all();
     return json({ scans: all.results || [] });
   }
+
+  if (path === '/api/report' && request.method === 'GET') {
+    const pin = cleanPin(url.searchParams.get('pin'));
+    const row = await env.DB.prepare('SELECT * FROM scans WHERE pin = ?').bind(pin).first();
+    if (!row) return json({ error: 'Scan not found' }, 404);
+    return json({ scan: row });
+  }
+
+  // Making and deleting scans is for the full staff key only.
+  if (!full) return json({ error: 'This key can only view results' }, 403);
 
   if (path === '/api/pins' && request.method === 'POST') {
     let body = {};
@@ -158,13 +177,6 @@ async function handle(request, env) {
       } catch (e) { pin = ''; }
     }
     return json({ error: 'Could not make a PIN. Try again.' }, 500);
-  }
-
-  if (path === '/api/report' && request.method === 'GET') {
-    const pin = cleanPin(url.searchParams.get('pin'));
-    const row = await env.DB.prepare('SELECT * FROM scans WHERE pin = ?').bind(pin).first();
-    if (!row) return json({ error: 'Scan not found' }, 404);
-    return json({ scan: row });
   }
 
   if (path === '/api/pins' && request.method === 'DELETE') {
@@ -243,7 +255,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 </section>
 <section id="app" class="hidden">
   <div id="topbar"><span id="who">Staff</span> <button id="logoutBtn" class="ghost small">Sign out</button></div>
-  <section class="card">
+  <section id="pinCard" class="card">
     <h2>Make a scan PIN</h2>
     <p>Give the PIN to the player. The player runs the command in Command Prompt (cmd). The report shows here when the scan ends.</p>
     <div class="row"><input id="note" maxlength="60" placeholder="Player name (optional)"><button id="pinBtn">Create PIN</button></div>
@@ -270,6 +282,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 <script>
 var SCAN_URL = '__SCAN_URL__';
 var key = sessionStorage.getItem('sagess_key') || '';
+var role = 'full';
 function $(id) { return document.getElementById(id); }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]; }); }
 function fmtTime(iso) { if (!iso) return '-'; var d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString(); }
@@ -292,6 +305,8 @@ function showLogin(msg) {
 function showApp() {
   $('loginCard').classList.add('hidden');
   $('app').classList.remove('hidden');
+  if (role === 'full') { $('pinCard').classList.remove('hidden'); $('who').textContent = 'Staff'; }
+  else { $('pinCard').classList.add('hidden'); $('who').textContent = 'Viewer (read only)'; }
   loadList();
 }
 function badge(s) {
@@ -311,7 +326,7 @@ function loadList() {
       scans.forEach(function (s) {
         h += '<tr><td class="mono">' + esc(s.pin) + '</td><td>' + esc(s.note || '-') + '</td><td>' + esc(fmtTime(s.created_at)) + '</td><td>' + badge(s) + '</td><td class="num">' + (s.highs == null ? '-' : s.highs) + '</td><td class="num">' + (s.warns == null ? '-' : s.warns) + '</td><td>';
         if (s.uploaded_at) h += '<button class="small" data-pin="' + esc(s.pin) + '">View report</button>';
-        else h += '<button class="ghost small" data-cmd="' + esc(s.pin) + '">Copy command</button>';
+        else if (role === 'full') h += '<button class="ghost small" data-cmd="' + esc(s.pin) + '">Copy command</button>';
         h += '</td></tr>';
       });
       h += '</tbody></table>';
@@ -350,7 +365,7 @@ $('loginBtn').onclick = function () {
   key = $('staffKey').value.trim();
   if (!key) { $('loginErr').textContent = 'Type the staff key.'; return; }
   sessionStorage.setItem('sagess_key', key);
-  api('/api/pins').then(function () { $('loginErr').textContent = ''; showApp(); }, function (e) { showLogin(e.status === 401 ? 'Wrong staff key.' : e.message); });
+  api('/api/me').then(function (d) { role = d.role || 'view'; $('loginErr').textContent = ''; showApp(); }, function (e) { showLogin(e.status === 401 ? 'Wrong staff key.' : e.message); });
 };
 $('staffKey').onkeydown = function (ev) { if (ev.key === 'Enter') $('loginBtn').click(); };
 $('logoutBtn').onclick = function () { sessionStorage.removeItem('sagess_key'); key = ''; showLogin(''); };
@@ -374,7 +389,7 @@ $('pinBtn').onclick = function () {
   });
 };
 $('copyBtn').onclick = function () { copyText($('cmdLine').textContent, $('copyMsg'), 'Copied'); };
-if (key) { api('/api/pins').then(function () { showApp(); }, function () { key = ''; sessionStorage.removeItem('sagess_key'); showLogin(''); }); }
+if (key) { api('/api/me').then(function (d) { role = d.role || 'view'; showApp(); }, function () { key = ''; sessionStorage.removeItem('sagess_key'); showLogin(''); }); }
 else { showLogin(''); }
 </script>
 </body>
