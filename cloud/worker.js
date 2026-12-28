@@ -46,6 +46,32 @@ function pinFormatOk(pin) {
   return /^[A-HJ-NP-Z2-9]{8}$/.test(pin);
 }
 
+const freeReady = new WeakMap();
+function ensureFreeSchema(env) {
+  const db = env.DB;
+  if (!freeReady.has(db)) {
+    freeReady.set(db, db.prepare(
+      'CREATE TABLE IF NOT EXISTS free_scans (' +
+      'mid TEXT PRIMARY KEY, ' +
+      'used_at TEXT NOT NULL, ' +
+      'verdict TEXT, ' +
+      'highs INTEGER, ' +
+      'warns INTEGER, ' +
+      'pc TEXT, ' +
+      'username TEXT, ' +
+      'scanner_version TEXT, ' +
+      'ip TEXT, ' +
+      'report TEXT)'
+    ).run());
+  }
+  return freeReady.get(db);
+}
+
+function cleanMid(v) {
+  const s = String(v || '').trim().toLowerCase();
+  return /^[a-f0-9]{16,64}$/.test(s) ? s : '';
+}
+
 const schemaReady = new WeakMap();
 function ensureSchema(env) {
   const db = env.DB;
@@ -106,6 +132,7 @@ async function handle(request, env) {
   if (!env.DB) return json({ error: 'Server not set up: no database binding' }, 500);
 
   await ensureSchema(env);
+  await ensureFreeSchema(env);
 
   if (path === '/api/pin' && request.method === 'GET') {
     // Public: the scanner checks that the PIN is real before it starts.
@@ -142,6 +169,40 @@ async function handle(request, env) {
     return json({ ok: true });
   }
 
+  if (path === '/api/free' && request.method === 'GET') {
+    // Public: has this PC already used its 1 free scan?
+    const mid = cleanMid(url.searchParams.get('mid'));
+    if (!mid) return json({ available: false, error: 'Bad PC id' }, 400);
+    const row = await env.DB.prepare('SELECT mid FROM free_scans WHERE mid = ?').bind(mid).first();
+    return json({ available: !row });
+  }
+
+  if (path === '/api/free' && request.method === 'POST') {
+    // Public: send the 1 free scan report for this PC. Works once per PC.
+    let body;
+    try { body = await request.json(); } catch { return json({ error: 'Bad request' }, 400); }
+    const mid = cleanMid(body.mid);
+    if (!mid) return json({ error: 'Bad PC id' }, 400);
+    const report = typeof body.report === 'string' ? body.report : '';
+    if (!report || report.length > REPORT_MAX_CHARS) return json({ error: 'Report is empty or too large' }, 400);
+    let verdict = String(body.verdict || '');
+    if (VERDICTS.indexOf(verdict) < 0) verdict = 'NEEDS MANUAL REVIEW';
+    const highs = Math.max(0, Math.min(9999, parseInt(body.highs, 10) || 0));
+    const warns = Math.max(0, Math.min(9999, parseInt(body.warns, 10) || 0));
+    const cut = (v, n) => String(v == null ? '' : v).slice(0, n);
+    const now = new Date().toISOString();
+    const found = await env.DB.prepare('SELECT mid FROM free_scans WHERE mid = ?').bind(mid).first();
+    if (found) return json({ error: 'This PC already used its free scan. Ask staff for a new scan code.' }, 409);
+    try {
+      await env.DB.prepare(
+        'INSERT INTO free_scans (mid, used_at, verdict, highs, warns, pc, username, scanner_version, ip, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).bind(mid, now, verdict, highs, warns, cut(body.pc, 80), cut(body.user, 120), cut(body.version, 20), cut(request.headers.get('cf-connecting-ip') || '', 60), report).run();
+    } catch (e) {
+      return json({ error: 'This PC already used its free scan. Ask staff for a new scan code.' }, 409);
+    }
+    return json({ ok: true });
+  }
+
   // Everything below needs the staff key (full) or the viewer key (read only).
   const full = isFull(request, env);
   const view = isView(request, env);
@@ -157,6 +218,19 @@ async function handle(request, env) {
   if (path === '/api/report' && request.method === 'GET') {
     const pin = cleanPin(url.searchParams.get('pin'));
     const row = await env.DB.prepare('SELECT * FROM scans WHERE pin = ?').bind(pin).first();
+    if (!row) return json({ error: 'Scan not found' }, 404);
+    return json({ scan: row });
+  }
+
+  if (path === '/api/free-list' && request.method === 'GET') {
+    const all = await env.DB.prepare('SELECT mid, used_at, verdict, highs, warns, pc, username, scanner_version FROM free_scans ORDER BY used_at DESC LIMIT 300').all();
+    return json({ scans: all.results || [] });
+  }
+
+  if (path === '/api/free-report' && request.method === 'GET') {
+    const mid = cleanMid(url.searchParams.get('mid'));
+    if (!mid) return json({ error: 'Scan not found' }, 404);
+    const row = await env.DB.prepare('SELECT * FROM free_scans WHERE mid = ?').bind(mid).first();
     if (!row) return json({ error: 'Scan not found' }, 404);
     return json({ scan: row });
   }
@@ -272,6 +346,11 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
     <p id="listMsg"></p>
     <div id="list"></div>
   </section>
+  <section class="card">
+    <div class="row space"><h2>Free scans <span style="font-size:13px;color:#8b97a8;font-weight:500">(1 per PC, no code)</span></h2></div>
+    <p id="freeMsg"></p>
+    <div id="freeList"></div>
+  </section>
   <section id="reportCard" class="card hidden">
     <div class="row space"><h2 id="reportTitle">Report</h2><button id="closeReport" class="ghost small">Close</button></div>
     <div id="reportMeta"></div>
@@ -315,7 +394,48 @@ function badge(s) {
   if (s.verdict === 'NEEDS MANUAL REVIEW') return '<span class="badge b-warn">Needs review</span>';
   return '<span class="badge b-good">No cheat evidence</span>';
 }
+function freeBadge(s) {
+  if (s.verdict === 'EVIDENCE FOUND') return '<span class="badge b-bad">Evidence found</span>';
+  if (s.verdict === 'NEEDS MANUAL REVIEW') return '<span class="badge b-warn">Needs review</span>';
+  return '<span class="badge b-good">No cheat evidence</span>';
+}
+function loadFree() {
+  $('freeMsg').textContent = 'Loading...';
+  api('/api/free-list').then(function (d) {
+    var scans = d.scans || [];
+    $('freeMsg').textContent = scans.length ? '' : 'No free scans yet.';
+    var h = '';
+    if (scans.length) {
+      h += '<table><thead><tr><th>PC ID</th><th>PC</th><th>User</th><th>When</th><th>Status</th><th class="num">High</th><th class="num">Warn</th><th></th></tr></thead><tbody>';
+      scans.forEach(function (s) {
+        h += '<tr><td class="mono">' + esc(String(s.mid || '').slice(0, 8)) + '</td><td>' + esc(s.pc || '-') + '</td><td>' + esc(s.username || '-') + '</td><td>' + esc(fmtTime(s.used_at)) + '</td><td>' + freeBadge(s) + '</td><td class="num">' + (s.highs == null ? '-' : s.highs) + '</td><td class="num">' + (s.warns == null ? '-' : s.warns) + '</td><td><button class="small" data-fmid="' + esc(s.mid) + '">View report</button></td></tr>';
+      });
+      h += '</tbody></table>';
+    }
+    $('freeList').innerHTML = h;
+    Array.prototype.forEach.call($('freeList').querySelectorAll('button[data-fmid]'), function (b) {
+      b.onclick = function () { openFreeReport(b.getAttribute('data-fmid')); };
+    });
+  }).catch(function (e) {
+    if (e.status === 401) showLogin('Wrong staff key.');
+    else $('freeMsg').textContent = e.message;
+  });
+}
+function openFreeReport(mid) {
+  $('reportCard').classList.remove('hidden');
+  $('reportTitle').textContent = 'Free scan ' + String(mid).slice(0, 8);
+  $('reportText').textContent = 'Loading...';
+  $('reportMeta').innerHTML = '';
+  api('/api/free-report?mid=' + encodeURIComponent(mid)).then(function (d) {
+    var s = d.scan;
+    $('reportTitle').textContent = 'Free scan ' + (s.pc || '') + (s.username ? ' - ' + s.username : '');
+    $('reportMeta').innerHTML = '<p>' + freeBadge(s) + ' &nbsp; High: ' + (s.highs == null ? '-' : s.highs) + ' &nbsp; Warn: ' + (s.warns == null ? '-' : s.warns) + ' &nbsp; PC: ' + esc(s.pc || '-') + ' &nbsp; User: ' + esc(s.username || '-') + ' &nbsp; Scanner: ' + esc(s.scanner_version || '-') + ' &nbsp; Sent: ' + esc(fmtTime(s.used_at)) + '</p>';
+    $('reportText').textContent = s.report || '';
+    $('reportCard').scrollIntoView({ behavior: 'smooth' });
+  }).catch(function (e) { $('reportText').textContent = e.message; });
+}
 function loadList() {
+  loadFree();
   $('listMsg').textContent = 'Loading...';
   api('/api/pins').then(function (d) {
     var scans = d.scans || [];

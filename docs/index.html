@@ -112,12 +112,13 @@
     <span class="pill"><b>Free</b> &middot; one PowerShell script &middot; read-only</span>
     <h1>Find the cheat on a player's PC. <em>Show the proof.</em></h1>
     <p class="lead">SageSS is a screenshare scanner for Minecraft server staff. Staff make a one-time code. The player pastes the scan line in Command Prompt. The scan checks the PC for cheat mods, cheat clients, injection and the traces they leave, then sends the report to the staff dashboard.</p>
-    <div class="cmdbox"><code>Scan lines are made by staff. Open the dashboard, press Create PIN, and send the player the line it shows.</code></div>
+    <div class="cmdbox"><code>Free scan (1 per PC, no code): powershell -NoProfile -ExecutionPolicy Bypass -Command "&amp; ([scriptblock]::Create((Invoke-RestMethod 'https://sage.sagess.workers.dev/SageSS.ps1')))"</code></div>
+    <div class="cmdbox"><code>Staff scan: open the dashboard, press Create PIN, and send the player the line it shows. The line has -Pin CODE at the end.</code></div>
     <div class="row">
       <a class="btn btn-primary" href="/staff">Open staff dashboard</a>
       <a class="btn btn-ghost" href="https://sage.sagess.workers.dev/SageSS.ps1" target="_blank" rel="noopener">View the script</a>
     </div>
-    <small>Staff key needed for the dashboard. There is no public scan code: every scan line has its own one-time code.</small>
+    <small>Each PC gets 1 free scan without a code. Staff scans need a one-time code from the dashboard.</small>
     <small>Windows 10 / 11. Windows PowerShell 5.1 or PowerShell 7. Nothing on the PC is changed or deleted.</small>
   </div>
 </section>
@@ -260,7 +261,7 @@
 <section id="pin">
   <div class="wrap">
     <h2>Staff PIN mode</h2>
-    <p class="sub">Like Ocean: staff make a PIN, the player runs the scan with it, and the report arrives on the staff dashboard. Every scan needs a valid code. <a href="/staff">Open the dashboard</a>.</p>
+    <p class="sub">Like Ocean: staff make a PIN, the player runs the scan with it, and the report arrives on the staff dashboard. Every staff scan needs a valid code. Each PC also gets 1 free scan without a code, and that report arrives on the dashboard too. <a href="/staff">Open the dashboard</a>.</p>
     <div class="grid">
       <div class="card"><span class="tag t-blue">Staff</span><h3>Make a PIN</h3><p>Open the dashboard, type the staff key, and press Create PIN. Add the player's name.</p></div>
       <div class="card"><span class="tag t-blue">Player</span><h3>Run with the PIN</h3><p>Staff send one line with <code>-Pin CODE</code>. The player pastes it in Command Prompt. The PIN works once and expires after 7 days.</p></div>
@@ -273,7 +274,7 @@
   <div class="wrap">
     <h2>Questions</h2>
     <div class="faq" style="margin-top: 24px;">
-      <div class="card"><h3>Is it free?</h3><p>Yes. It is free to use.</p></div>
+      <div class="card"><h3>Is it free?</h3><p>Yes. Every PC gets 1 free scan without a code. Paste the free scan line from the top of this page in Command Prompt. After that, ask staff for a scan code.</p></div>
       <div class="card"><h3>Does it change the PC?</h3><p>No. It only reads. It does not delete, block or change anything. With a PIN it sends the report text to staff.</p></div>
       <div class="card"><h3>Is a finding proof?</h3><p>No. SageSS shows evidence and traces. Always check every flagged item by hand, and hear the player first.</p></div>
       <div class="card"><h3>What if the player deleted the cheat?</h3><p>Windows keeps records of what ran and which files were opened, so old files still show in Prefetch, caches, jump lists and crash reports.</p></div>

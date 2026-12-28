@@ -3,7 +3,8 @@
 Small Cloudflare Worker + D1 database. It serves the staff dashboard and stores scan reports.
 
 - `worker.js` - the whole server: dashboard page, API, and the table setup.
-- Staff key (`STAFF_KEY` secret) protects the dashboard and API.
+- Staff key (`STAFF_KEY` secret) protects the dashboard and API. A read-only `VIEW_KEY` can view results only.
+- Free scans are limited to 1 per PC. The PC ID is a SHA-256 hash of the Windows MachineGuid, stored in the D1 table `free_scans`.
 - Player side needs only the PIN. A PIN works once and expires after 7 days.
 
 ## API
@@ -13,10 +14,14 @@ Small Cloudflare Worker + D1 database. It serves the staff dashboard and stores 
 | GET | `/` | anyone | Staff dashboard page |
 | GET | `/api/pin?pin=CODE` | scanner | Is the PIN real and unused? |
 | POST | `/api/upload` | scanner | Send `{pin, report, verdict, highs, warns, pc, user, version}` |
+| GET | `/api/free?mid=ID` | scanner | Does this PC still have its 1 free scan? |
+| POST | `/api/free` | scanner | Send the free scan `{mid, report, verdict, highs, warns, pc, user, version}`. Works once per PC ID |
 | GET | `/api/pins` | staff key | List scans (no report text) |
 | POST | `/api/pins` | staff key | Make a PIN, body `{note}` |
 | GET | `/api/report?pin=CODE` | staff key | Full report of one scan |
 | DELETE | `/api/pins?pin=CODE` | staff key | Delete a scan |
+| GET | `/api/free-list` | staff key | List free scans (no report text) |
+| GET | `/api/free-report?mid=ID` | staff key | Full report of one free scan |
 
 Staff key goes in the `x-staff-key` header.
 

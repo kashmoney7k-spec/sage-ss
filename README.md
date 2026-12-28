@@ -52,7 +52,7 @@ It is read-only. It does not change or delete anything. With `-Pin` it also send
 
 **Run it from Command Prompt (`cmd.exe`) only.** If the tool is started from a PowerShell window or another host, it stops and shows a message.
 
-Every scan needs a one-time code from staff.
+Each PC gets 1 free scan without a code. Staff scans need a one-time code from staff.
 
 1. Staff open the dashboard: https://sage.sagess.workers.dev/staff (staff key, kept on the staff PC). Website: https://sage.sagess.workers.dev
 2. Press **Create PIN** and add the player's name.
@@ -63,7 +63,7 @@ Every scan needs a one-time code from staff.
 powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Invoke-RestMethod 'https://sage.sagess.workers.dev/SageSS.ps1'))) -Pin ABCD2345"
 ```
 
-Without a code, the tool stops and asks for one. A code works once and expires after 7 days.
+Without a code, the tool runs the 1 free scan for that PC. The free scan is tied to the PC (hash of the Windows MachineGuid). After that, running without a code stops and asks for one. A code works once and expires after 7 days.
 
 When the tool needs admin rights, it opens a new Command Prompt window and runs itself there.
 
@@ -74,6 +74,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File SageSS.ps1
 ```
 
 Switches: `-ModsOnly`, `-SystemOnly`, `-NoReport`, `-NoElevate`, `-NoPause`, `-ModsPath "D:\mc\mods"`, `-ReportPath "C:\out.txt"`, `-Pin CODE`.
+
+## Free scan (1 per PC)
+
+- Run the tool with no `-Pin`. It asks the server if this PC still has its free scan.
+- After the scan, the report is sent to the dashboard under **Free scans** and the PC is marked as used.
+- A second run on the same PC without a code is refused. A staff PIN works on any PC.
 
 ## PIN mode (like Ocean)
 
