@@ -15,7 +15,7 @@ param(
     [string]$Pin = ''
 )
 
-$script:Version = '1.8.0'
+$script:Version = '1.9.0'
 $script:SelfUrl = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'
 # Staff dashboard server for -Pin mode. Fill in after deploy (workers.dev URL).
 $script:PinServer = ''
@@ -3192,6 +3192,27 @@ if (-not $env:SAGESS_TEST -and -not (Test-StartedFromCmd)) {
     exit 1
 }
 
+# Every scan needs a one-time code from staff. (SAGESS_TEST skips this for local tests.)
+if (-not $env:SAGESS_TEST) {
+    if (-not $Pin) {
+        Write-Host ''
+        Write-Host '  SageSS needs a one-time scan code from staff.' -ForegroundColor Red
+        Write-Host '  Ask staff for your scan line with -Pin CODE, then paste that line in Command Prompt.' -ForegroundColor Yellow
+        Write-Host ''
+        exit 1
+    }
+    $Pin = $Pin.Trim().ToUpperInvariant()
+    $pinOk = $false
+    if (-not $script:PinServer) { Write-Host '  The scan code server is not set up yet. Ask staff.' -ForegroundColor Red }
+    elseif ($Pin -notmatch '^[A-HJ-NP-Z2-9]{8}$') { Write-Host '  This scan code is not the right format (8 letters and numbers). Check the line from staff.' -ForegroundColor Red }
+    else {
+        $chk = Test-ScanPin -ScanPin $Pin
+        if ($chk.Ok) { $pinOk = $true }
+        else { Write-Host ('  ' + $chk.Message) -ForegroundColor Red }
+    }
+    if (-not $pinOk) { Write-Host '  Scan not started.' -ForegroundColor Yellow; exit 1 }
+}
+
 $script:IsAdmin = Test-Admin
 if (-not $script:IsAdmin) { Invoke-SelfElevate }
 $script:IsAdmin = Test-Admin
@@ -3200,19 +3221,6 @@ $script:JavaProcs = @()
 try { $script:JavaProcs = @(Get-JavaProcesses) } catch { }
 
 Show-Banner
-
-if ($Pin) {
-    $Pin = $Pin.Trim().ToUpperInvariant()
-    $pinOk = $false
-    if (-not $script:PinServer) { Write-Host '  PIN mode is not set up on this copy of SageSS. Run again without -Pin.' -ForegroundColor Red }
-    elseif ($Pin -notmatch '^[A-HJ-NP-Z2-9]{8}$') { Write-Host '  This PIN is not the right format (8 letters and numbers). Check the PIN from staff.' -ForegroundColor Red }
-    else {
-        $chk = Test-ScanPin -ScanPin $Pin
-        if ($chk.Ok) { $pinOk = $true }
-        else { Write-Host ('  ' + $chk.Message) -ForegroundColor Red }
-    }
-    if (-not $pinOk) { Write-Host '  Scan not started.' -ForegroundColor Yellow; exit 1 }
-}
 
 $modOut = $null
 if (-not $ModsOnly) {
