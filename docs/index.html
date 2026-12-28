@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SageSS - Minecraft screenshare analyzer</title>
+<meta name="description" content="SageSS is a free Minecraft screenshare scanner for server staff. It finds cheat mods, clients, injection and traces on a player's PC. Read-only.">
+<style>
+  :root {
+    --bg: #0b0e13;
+    --panel: #11161f;
+    --panel2: #0e131b;
+    --line: #222b38;
+    --text: #e8ecf3;
+    --muted: #93a0b2;
+    --red: #ff5c5c;
+    --red-bg: #3a0f12;
+    --green: #58d68d;
+    --amber: #ffd166;
+    --accent: #3b82f6;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 "Segoe UI", system-ui, -apple-system, sans-serif; }
+  a { color: #8ab4ff; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1060px; margin: 0 auto; padding: 0 20px; }
+  header.nav { position: sticky; top: 0; z-index: 5; background: rgba(11, 14, 19, .88); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+  .nav .wrap { display: flex; align-items: center; justify-content: space-between; height: 58px; }
+  .brand { font-weight: 800; letter-spacing: 1.5px; font-size: 18px; }
+  .brand em { font-style: normal; color: var(--red); }
+  .nav nav a { color: var(--muted); margin-left: 20px; font-size: 14px; }
+  .nav nav a:hover { color: var(--text); text-decoration: none; }
+  .hero { padding: 74px 0 56px; background: radial-gradient(900px 420px at 20% -10%, rgba(255, 92, 92, .14), transparent 60%), radial-gradient(700px 380px at 95% 10%, rgba(59, 130, 246, .10), transparent 60%); }
+  .hero h1 { font-size: clamp(32px, 5.2vw, 54px); line-height: 1.08; margin: 0 0 16px; letter-spacing: -0.5px; }
+  .hero h1 em { font-style: normal; color: var(--red); }
+  .hero p.lead { font-size: 18px; color: var(--muted); max-width: 640px; margin: 0 0 26px; }
+  .pill { display: inline-block; padding: 4px 12px; border: 1px solid var(--line); border-radius: 99px; font-size: 13px; color: var(--muted); margin-bottom: 18px; background: var(--panel); }
+  .pill b { color: var(--green); font-weight: 600; }
+  .cmdbox { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin: 0 0 12px; overflow-x: auto; }
+  .cmdbox code { font: 13px/1.5 Consolas, ui-monospace, monospace; color: #d7e2f0; white-space: pre; display: block; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  button.btn, a.btn { display: inline-block; border: 0; border-radius: 8px; padding: 10px 16px; font: 600 14px "Segoe UI", system-ui, sans-serif; cursor: pointer; }
+  .btn-primary { background: var(--red); color: #fff; }
+  .btn-primary:hover { background: #ff7373; text-decoration: none; }
+  .btn-ghost { background: transparent; border: 1px solid var(--line); color: var(--text); }
+  .btn-ghost:hover { border-color: #3a475c; text-decoration: none; }
+  .copied { color: var(--green); font-size: 13px; }
+  .hero small { display: block; color: var(--muted); margin-top: 12px; font-size: 13px; }
+  section { padding: 56px 0; border-top: 1px solid var(--line); }
+  h2 { font-size: clamp(24px, 3.4vw, 34px); margin: 0 0 8px; letter-spacing: -0.3px; }
+  .sub { color: var(--muted); max-width: 660px; margin: 0 0 30px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  .card h3 { font-size: 16px; margin: 0 0 6px; }
+  .card p { margin: 0; color: var(--muted); font-size: 14px; }
+  .card .tag { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .8px; text-transform: uppercase; margin-bottom: 8px; }
+  .t-red { color: var(--red); }
+  .t-green { color: var(--green); }
+  .t-blue { color: #8ab4ff; }
+  .t-amber { color: var(--amber); }
+  .steps { counter-reset: s; display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .step { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; position: relative; }
+  .step::before { counter-increment: s; content: counter(s, decimal-leading-zero); font: 800 13px Consolas, monospace; color: var(--red); display: block; margin-bottom: 8px; }
+  .step h3 { font-size: 15px; margin: 0 0 6px; }
+  .step p { margin: 0; color: var(--muted); font-size: 14px; }
+  .terminal { background: #070a0e; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; box-shadow: 0 24px 60px rgba(0, 0, 0, .45); margin-top: 34px; }
+  .term-bar { display: flex; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--line); background: #0c1118; }
+  .term-bar i { width: 10px; height: 10px; border-radius: 50%; background: #2a3441; display: block; }
+  .terminal pre { margin: 0; padding: 16px 18px; font: 12.5px/1.65 Consolas, ui-monospace, monospace; color: #b9c6d8; overflow-x: auto; }
+  .hi { background: var(--red-bg); color: #ff8a8a; font-weight: 800; padding: 1px 4px; border-radius: 3px; display: inline-block; }
+  .ok { color: var(--green); }
+  .dim { color: #6b7a8d; }
+  .amber { color: var(--amber); }
+  .faq { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .faq .card h3 { margin-bottom: 4px; }
+  footer { border-top: 1px solid var(--line); padding: 28px 0 40px; color: var(--muted); font-size: 13px; }
+  footer .wrap { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  @media (max-width: 860px) {
+    .grid { grid-template-columns: 1fr 1fr; }
+    .steps { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 600px) {
+    .grid, .steps, .faq { grid-template-columns: 1fr; }
+    .nav nav a { margin-left: 12px; font-size: 13px; }
+    .hero { padding-top: 48px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <div class="brand">SAGE<em>SS</em></div>
+    <nav>
+      <a href="#checks">What it checks</a>
+      <a href="#how">How it works</a>
+      <a href="#pin">Staff PIN</a>
+      <a href="#faq">FAQ</a>
+      <a href="https://github.com/kashmoney7k-spec/sage-ss" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<section class="hero">
+  <div class="wrap">
+    <span class="pill"><b>Free</b> &middot; one PowerShell script &middot; read-only</span>
+    <h1>Find the cheat on a player's PC. <em>Show the proof.</em></h1>
+    <p class="lead">SageSS is a screenshare scanner for Minecraft server staff. The player pastes one line in Command Prompt. The scan checks the PC for cheat mods, cheat clients, injection and the traces they leave, then prints a clear verdict.</p>
+    <div class="cmdbox"><code id="cmd">powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Expression (Invoke-RestMethod 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1')"</code></div>
+    <div class="row">
+      <button class="btn btn-primary" id="copyBtn">Copy command</button>
+      <a class="btn btn-ghost" href="https://github.com/kashmoney7k-spec/sage-ss" target="_blank" rel="noopener">View source</a>
+      <span class="copied" id="copied"></span>
+    </div>
+    <small>Windows 10 / 11. Windows PowerShell 5.1 or PowerShell 7. Nothing on the PC is changed or deleted.</small>
+  </div>
+</section>
+
+<section id="checks">
+  <div class="wrap">
+    <h2>What it checks</h2>
+    <p class="sub">Deep checks on the mods folder and the whole PC. Cheat names stand out in bold red in the console.</p>
+    <div class="grid">
+      <div class="card"><span class="tag t-red">Mods</span><h3>Mods folder, deep scan</h3><p>Hash lookup on Modrinth and Megabase. Unknown jars are opened and scanned for cheat client names, 170+ cheat modules, obfuscation, download code and JVM injection.</p></div>
+      <div class="card"><span class="tag t-red">Running game</span><h3>Injected clients</h3><p>Reads Java arguments and the classes loaded inside the running game. A client injected with no mod jar is still found.</p></div>
+      <div class="card"><span class="tag t-red">Game run</span><h3>Loaded in the last game</h3><p>Reads the Minecraft log to show which flagged mods were actually loaded in the last game run.</p></div>
+      <div class="card"><span class="tag t-amber">History</span><h3>Programs that ran</h3><p>Prefetch, UserAssist, MUI cache, AppCompat, jump lists, RecentDocs and file dialog history: cheat programs and files that ran, even if they were deleted later.</p></div>
+      <div class="card"><span class="tag t-amber">Web</span><h3>Browser and network</h3><p>History, downloads and bookmarks for cheat sites and cheat files. Hosts file and DNS cache for cheat domains.</p></div>
+      <div class="card"><span class="tag t-amber">Traces</span><h3>Cleanup and hiding</h3><p>Cleared event logs, deleted USN journal, Recycle Bin names, crash reports, Defender exclusions and threat history, Run dialog, typed paths, shell history.</p></div>
+      <div class="card"><span class="tag t-blue">Minecraft</span><h3>Every install</h3><p>Official, Prism, MultiMC, Modrinth App, CurseForge, profile folders and the running game. Version jars are compared with the official Mojang hash.</p></div>
+      <div class="card"><span class="tag t-blue">Minecraft</span><h3>Launcher and game files</h3><p>Launcher profiles with Java agent arguments, in-game command history, old logs, crash reports, cheat config names and a deep sweep for loose jar / exe files.</p></div>
+      <div class="card"><span class="tag t-green">Report</span><h3>Clear verdict</h3><p>High findings, warnings, and a plain text report saved to the Desktop. Every finding shows where it came from.</p></div>
+    </div>
+
+    <div class="terminal">
+      <div class="term-bar"><i></i><i></i><i></i></div>
+      <pre>  <span class="hi">&gt;&gt;&gt; CHEATS FOUND IN MODS FOLDER: 3 &lt;&lt;&lt;</span>
+    &gt; meteor-client-1.21.11-52.jar    <span class="hi">[Suspicious High]</span>
+    &gt; dqrkisv8.jar                    <span class="hi">[Suspicious High]</span>
+  <span class="ok">&gt;&gt;&gt; LAUNCHED IN LAST GAME RUN: 1 - YES &lt;&lt;&lt;</span>
+    &gt; meteor-client-1.21.11-52.jar   (last run, log time 2026-12-27 21:14)
+
+  <span class="dim">FILE DIALOG HISTORY (OPEN AND SAVE BOXES)</span>
+  <span class="hi">[!!] Cheat name in file dialog history (jar)</span>
+       Dqrkis &middot; dqrkisv8.jar
+  <span class="hi">[!!] Cheat name in file dialog history (zip)</span>
+       XRay &middot; Xray_Ultimate_1.21_v5.3.1.zip
+
+  <span class="amber">[! ] Cheat keyword(s) in Minecraft crash report (2025-07-26)</span>
+       AutoEat, Meteor Client, StorageESP, Tracers, XRay
+
+  <span class="hi">&gt;&gt;&gt; VERDICT: EVIDENCE FOUND - 46 high finding(s), 22 warning(s) &lt;&lt;&lt;</span>
+  <span class="dim">Evidence, not proof. Check every flagged item by hand.</span></pre>
+    </div>
+  </div>
+</section>
+
+<section id="how">
+  <div class="wrap">
+    <h2>How a screenshare works</h2>
+    <p class="sub">Four steps. No install. No files to download by hand.</p>
+    <div class="steps">
+      <div class="step"><h3>Player opens Command Prompt</h3><p>Windows key, type <b>cmd</b>, press Enter.</p></div>
+      <div class="step"><h3>Player pastes the line</h3><p>The scan starts. It asks for admin rights in a new window.</p></div>
+      <div class="step"><h3>Scan runs</h3><p>About 40 seconds. It reads traces and prints findings in bold red.</p></div>
+      <div class="step"><h3>Staff review the report</h3><p>Full report on the Desktop, or sent to the staff dashboard with a PIN.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="pin">
+  <div class="wrap">
+    <h2>Staff PIN mode</h2>
+    <p class="sub">Like Ocean: staff make a PIN, the player runs the scan with it, and the report arrives on the staff dashboard.</p>
+    <div class="grid">
+      <div class="card"><span class="tag t-blue">Staff</span><h3>Make a PIN</h3><p>Open the dashboard, type the staff key, and press Create PIN. Add the player's name.</p></div>
+      <div class="card"><span class="tag t-blue">Player</span><h3>Run with the PIN</h3><p>Staff send one line with <code>-Pin CODE</code>. The player pastes it in Command Prompt. The PIN works once and expires after 7 days.</p></div>
+      <div class="card"><span class="tag t-green">Staff</span><h3>Read the report</h3><p>The dashboard shows the verdict, the high and warning counts, and the full report text. Nothing extra to send.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="faq">
+  <div class="wrap">
+    <h2>Questions</h2>
+    <div class="faq" style="margin-top: 24px;">
+      <div class="card"><h3>Is it free?</h3><p>Yes. The script and the server code are open on GitHub.</p></div>
+      <div class="card"><h3>Does it change the PC?</h3><p>No. It only reads. It does not delete, block or change anything. With a PIN it sends the report text to staff.</p></div>
+      <div class="card"><h3>Is a finding proof?</h3><p>No. SageSS shows evidence and traces. Always check every flagged item by hand, and hear the player first.</p></div>
+      <div class="card"><h3>What if the player deleted the cheat?</h3><p>Windows keeps records of what ran and which files were opened, so old files still show in Prefetch, caches, jump lists and crash reports.</p></div>
+      <div class="card"><h3>Does it work on Bedrock?</h3><p>The tool is built for Minecraft Java on Windows. Bedrock files are not checked.</p></div>
+      <div class="card"><h3>Which Windows versions?</h3><p>Windows 10 and 11 with PowerShell 5.1 or 7. Admin gives the fullest result.</p></div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>SageSS - Minecraft screenshare analyzer. Not affiliated with Mojang or Microsoft.</span>
+    <span><a href="https://github.com/kashmoney7k-spec/sage-ss" target="_blank" rel="noopener">Source on GitHub</a></span>
+  </div>
+</footer>
+
+<script>
+  var btn = document.getElementById('copyBtn');
+  var msg = document.getElementById('copied');
+  btn.onclick = function () {
+    var text = document.getElementById('cmd').textContent;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { msg.textContent = 'Copied'; }, function () { msg.textContent = 'Copy failed. Select the text and copy it.'; });
+    } else { msg.textContent = 'Copy failed. Select the text and copy it.'; }
+  };
+</script>
+</body>
+</html>
