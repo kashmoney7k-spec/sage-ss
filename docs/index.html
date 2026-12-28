@@ -69,6 +69,10 @@
   .term-bar { display: flex; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--line); background: #0c1118; }
   .term-bar i { width: 10px; height: 10px; border-radius: 50%; background: #2a3441; display: block; }
   .terminal pre { margin: 0; padding: 16px 18px; font: 12.5px/1.65 Consolas, ui-monospace, monospace; color: #b9c6d8; overflow-x: auto; }
+  #simOut { min-height: 340px; }
+  .sim-note { display: inline-block; padding: 3px 10px; border: 1px solid var(--line); border-radius: 99px; font-size: 12px; color: var(--amber); background: var(--panel); margin-bottom: 10px; }
+  .cursor { display: inline-block; width: 7px; height: 13px; background: #b9c6d8; vertical-align: -2px; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
   .hi { background: var(--red-bg); color: #ff8a8a; font-weight: 800; padding: 1px 4px; border-radius: 3px; display: inline-block; }
   .ok { color: var(--green); }
   .dim { color: #6b7a8d; }
@@ -95,6 +99,7 @@
     <div class="brand">SAGE<em>SS</em></div>
     <nav>
       <a href="#checks">What it checks</a>
+      <a href="#sim">Simulation</a>
       <a href="#how">How it works</a>
       <a href="#pin">Staff PIN</a>
       <a href="#faq">FAQ</a>
@@ -155,6 +160,89 @@
     </div>
   </div>
 </section>
+
+<section id="sim">
+  <div class="wrap">
+    <h2>Simulation</h2>
+    <p class="sub">Watch what a SageSS scan looks like in Command Prompt. This is an example only. It does not run on your PC and it does not touch any server.</p>
+    <span class="sim-note">Demo &middot; example output, not a real scan</span>
+    <div class="row" style="margin-bottom: 4px;">
+      <button class="btn btn-primary" id="simCheat" type="button">Run cheat example</button>
+      <button class="btn btn-ghost" id="simClean" type="button">Run clean example</button>
+    </div>
+    <div class="terminal">
+      <div class="term-bar"><i></i><i></i><i></i></div>
+      <pre id="simOut"><span class="dim">Press a button above to play the example scan.</span></pre>
+    </div>
+  </div>
+</section>
+
+<script>
+(function () {
+  var out = document.getElementById('simOut');
+  var timer = null;
+  var runId = 0;
+  var cheatLines = [
+    ['<span class="dim">SageSS scan started with PIN demo only</span>', 250],
+    ['<span class="dim">Checking admin rights ....... OK</span>', 300],
+    ['<span class="dim">Checking mods folder ........ </span>', 400],
+    ['  <span class="hi">&gt;&gt;&gt; CHEATS FOUND IN MODS FOLDER: 2 &lt;&lt;&lt;</span>', 450],
+    ['    &gt; meteor-client-1.21.11-52.jar    <span class="hi">[Suspicious High]</span>', 300],
+    ['    &gt; dqrkisv8.jar                    <span class="hi">[Suspicious High]</span>', 300],
+    ['<span class="dim">Checking the running game ....</span>', 450],
+    ['  <span class="ok">&gt;&gt;&gt; LAUNCHED IN LAST GAME RUN: 1 - YES &lt;&lt;&lt;</span>', 300],
+    ['    &gt; meteor-client-1.21.11-52.jar   (last run, log time 2026-12-27 21:14)', 350],
+    ['<span class="dim">Checking file dialog history ...</span>', 450],
+    ['  <span class="hi">[!!] Cheat name in file dialog history (jar) - Dqrkis</span>', 300],
+    ['  <span class="hi">[!!] Cheat name in file dialog history (zip) - XRay</span>', 300],
+    ['<span class="dim">Checking crash reports ..........</span>', 450],
+    ['  <span class="amber">[! ] Cheat keyword(s) in crash report: AutoEat, Meteor Client, Tracers, XRay</span>', 350],
+    ['<span class="dim">Checking browser history and network ...</span>', 450],
+    ['  <span class="amber">[! ] Cheat site in browser history: example-cheats.invalid</span>', 350],
+    ['<span class="dim">Sending report to staff dashboard ...</span>', 450],
+    ['  <span class="ok">Report sent. PIN marked as used.</span>', 400],
+    ['', 200],
+    ['<span class="hi">&gt;&gt;&gt; VERDICT: EVIDENCE FOUND - 46 high finding(s), 22 warning(s) &lt;&lt;&lt;</span>', 300],
+    ['<span class="dim">Evidence, not proof. Staff check every flagged item by hand.</span>', 250]
+  ];
+  var cleanLines = [
+    ['<span class="dim">SageSS scan started with PIN demo only</span>', 250],
+    ['<span class="dim">Checking admin rights ....... OK</span>', 300],
+    ['<span class="dim">Checking mods folder ........ </span>', 450],
+    ['  <span class="ok">&gt;&gt;&gt; MODS FOLDER: no cheat names, all hashes known &lt;&lt;&lt;</span>', 350],
+    ['<span class="dim">Checking the running game ....</span>', 450],
+    ['  <span class="ok">&gt;&gt;&gt; RUNNING GAME: no injected classes, no cheat Java arguments &lt;&lt;&lt;</span>', 350],
+    ['<span class="dim">Checking programs that ran, browser, traces ...</span>', 500],
+    ['  <span class="ok">No cheat programs, cheat sites or cheat files found.</span>', 350],
+    ['  <span class="ok">No cleared logs, no deleted journal, no hidden exclusions.</span>', 350],
+    ['<span class="dim">Sending report to staff dashboard ...</span>', 450],
+    ['  <span class="ok">Report sent. PIN marked as used.</span>', 400],
+    ['', 200],
+    ['<span class="ok">&gt;&gt;&gt; VERDICT: NO CHEAT EVIDENCE FOUND - 0 high finding(s), 0 warning(s) &lt;&lt;&lt;</span>', 300],
+    ['<span class="dim">This is an example. A real result can still be checked by staff.</span>', 250]
+  ];
+  function play(lines) {
+    if (timer) { clearTimeout(timer); timer = null; }
+    runId++;
+    var myRun = runId;
+    var i = 0;
+    out.innerHTML = '<span class="cursor"></span>';
+    function next() {
+      if (myRun !== runId) return;
+      if (i >= lines.length) return;
+      var line = lines[i][0];
+      var delay = lines[i][1];
+      i++;
+      var cur = out.querySelector('.cursor');
+      if (cur) { cur.insertAdjacentHTML('beforebegin', line + '\n'); } else { out.insertAdjacentHTML('beforeend', line + '\n'); }
+      timer = setTimeout(next, delay);
+    }
+    next();
+  }
+  document.getElementById('simCheat').onclick = function () { play(cheatLines); };
+  document.getElementById('simClean').onclick = function () { play(cleanLines); };
+})();
+</script>
 
 <section id="how">
   <div class="wrap">
