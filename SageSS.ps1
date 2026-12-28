@@ -11,11 +11,15 @@ param(
     [switch]$NoElevate,
     [switch]$NoPause,
     [string]$ModsPath = '',
-    [string]$ReportPath = ''
+    [string]$ReportPath = '',
+    [string]$Pin = ''
 )
 
-$script:Version = '1.7.0'
+$script:Version = '1.8.0'
 $script:SelfUrl = 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'
+# Staff dashboard server for -Pin mode. Fill in after deploy (workers.dev URL).
+$script:PinServer = ''
+if ($env:SAGESS_SERVER) { $script:PinServer = [string]$env:SAGESS_SERVER }
 $script:UserAgent = "SageSS/$($script:Version) (Minecraft screenshare analyzer)"
 
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
@@ -3042,6 +3046,7 @@ function Show-Banner {
     $adm = if ($script:IsAdmin) { 'yes' } else { 'no (limited checks)' }
     Out-Line ("  Time: {0}   Admin: {1}" -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $adm) -Color 'White'
     if (-not $script:IsAdmin) { Out-Line '  [ i] Security log and Prefetch checks work best in an admin window.' -Color 'Yellow' }
+    if ($Pin) { Out-Line ("  PIN: {0}   The full scan report will be sent to staff." -f $Pin) -Color 'Yellow' }
 }
 
 function Invoke-SelfElevate {
@@ -3054,8 +3059,10 @@ function Invoke-SelfElevate {
         if ($NoReport) { $psArgs += ' -NoReport' }
         if ($ModsPath) { $psArgs += " -ModsPath `"$ModsPath`"" }
         if ($ReportPath) { $psArgs += " -ReportPath `"$ReportPath`"" }
+        if ($Pin) { $psArgs += " -Pin $Pin" }
     } elseif ($script:SelfUrl -and $script:SelfUrl -notmatch 'USER/REPO') {
         $psArgs = "-NoProfile -ExecutionPolicy Bypass -Command `"Invoke-Expression (Invoke-RestMethod '$($script:SelfUrl)')`""
+        if ($Pin) { $psArgs = "-NoProfile -ExecutionPolicy Bypass -Command `"& ([scriptblock]::Create((Invoke-RestMethod '$($script:SelfUrl)'))) -Pin $Pin`"" }
     }
     if (-not $psArgs) { return }
     Write-Host '  Asking for administrator rights. A new Command Prompt window will open...' -ForegroundColor Yellow
@@ -3065,6 +3072,37 @@ function Invoke-SelfElevate {
     } catch {
         Write-Host '  Administrator rights were not granted. Continuing with limited checks.' -ForegroundColor Yellow
     }
+}
+
+function Test-ScanPin {
+    param([string]$ScanPin)
+    $url = ($script:PinServer.TrimEnd('/') + '/api/pin?pin=' + [Uri]::EscapeDataString($ScanPin))
+    try {
+        $r = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 20 -ErrorAction Stop
+        if (-not $r.valid) { return @{ Ok = $false; Message = 'This PIN is not valid or has expired. Ask staff for a new PIN.' } }
+        if ($r.used) { return @{ Ok = $false; Message = 'This PIN was already used. Ask staff for a new PIN.' } }
+        return @{ Ok = $true; Message = '' }
+    } catch {
+        return @{ Ok = $false; Message = ('Could not reach the staff server: ' + $_.Exception.Message) }
+    }
+}
+
+function Send-PinReport {
+    param([string]$ScanPin, [string]$ReportText, [string]$Verdict, [int]$Highs, [int]$Warns)
+    $payload = @{
+        pin = $ScanPin
+        report = $ReportText
+        verdict = $Verdict
+        highs = $Highs
+        warns = $Warns
+        pc = $env:COMPUTERNAME
+        user = "$env:USERDOMAIN\$env:USERNAME"
+        version = $script:Version
+    }
+    $body = $payload | ConvertTo-Json -Depth 3 -Compress
+    $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+    $uri = ($script:PinServer.TrimEnd('/') + '/api/upload')
+    return Invoke-RestMethod -Uri $uri -Method Post -Body $bytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 90 -ErrorAction Stop
 }
 
 function Show-Summary {
@@ -3163,6 +3201,19 @@ try { $script:JavaProcs = @(Get-JavaProcesses) } catch { }
 
 Show-Banner
 
+if ($Pin) {
+    $Pin = $Pin.Trim().ToUpperInvariant()
+    $pinOk = $false
+    if (-not $script:PinServer) { Write-Host '  PIN mode is not set up on this copy of SageSS. Run again without -Pin.' -ForegroundColor Red }
+    elseif ($Pin -notmatch '^[A-HJ-NP-Z2-9]{8}$') { Write-Host '  This PIN is not the right format (8 letters and numbers). Check the PIN from staff.' -ForegroundColor Red }
+    else {
+        $chk = Test-ScanPin -ScanPin $Pin
+        if ($chk.Ok) { $pinOk = $true }
+        else { Write-Host ('  ' + $chk.Message) -ForegroundColor Red }
+    }
+    if (-not $pinOk) { Write-Host '  Scan not started.' -ForegroundColor Yellow; exit 1 }
+}
+
 $modOut = $null
 if (-not $ModsOnly) {
     Invoke-SystemInfo
@@ -3219,6 +3270,22 @@ if (-not $NoReport) {
         Out-Line '  Send this file to staff. It has the full scan result.' -Color 'DarkGray'
     } catch {
         Out-Line ("  Could not save report: {0}" -f $_.Exception.Message) -Color 'Yellow'
+    }
+}
+
+if ($Pin) {
+    $badCount = @($script:Findings | Where-Object { $_.Severity -eq 'Bad' }).Count
+    $warnCount = @($script:Findings | Where-Object { $_.Severity -eq 'Warn' }).Count
+    $verdictTxt = if ($badCount -gt 0) { 'EVIDENCE FOUND' } elseif ($warnCount -gt 0) { 'NEEDS MANUAL REVIEW' } else { 'NO CHEAT EVIDENCE FOUND' }
+    Out-Line ''
+    Out-Line ("  Sending report to staff (PIN {0})..." -f $Pin) -Color 'Cyan'
+    try {
+        $sent = Send-PinReport -ScanPin $Pin -ReportText ($script:Report -join "`r`n") -Verdict $verdictTxt -Highs $badCount -Warns $warnCount
+        if ($sent -and $sent.ok) { Out-Line '  Report sent to staff. You can close this window.' -Color 'Green' }
+        else { Out-Line '  The server did not confirm the upload. Send the saved report file to staff by hand.' -Color 'Yellow' }
+    } catch {
+        Out-Line ("  Upload failed: {0}" -f $_.Exception.Message) -Color 'Red'
+        Out-Line '  Send the saved report file to staff by hand instead.' -Color 'Yellow'
     }
 }
 

@@ -1,7 +1,7 @@
 # SageSS - Minecraft screen share analyzer
 
 One PowerShell script that staff run on a player's PC during a screen share.
-It is read-only. It does not change, delete or upload anything.
+It is read-only. It does not change or delete anything. With `-Pin` it also sends the report to the staff dashboard (see below).
 
 ## What it checks
 
@@ -66,7 +66,21 @@ Local use (type this in Command Prompt, from the folder with `SageSS.ps1`):
 powershell -NoProfile -ExecutionPolicy Bypass -File SageSS.ps1
 ```
 
-Switches: `-ModsOnly`, `-SystemOnly`, `-NoReport`, `-NoElevate`, `-NoPause`, `-ModsPath "D:\mc\mods"`, `-ReportPath "C:\out.txt"`.
+Switches: `-ModsOnly`, `-SystemOnly`, `-NoReport`, `-NoElevate`, `-NoPause`, `-ModsPath "D:\mc\mods"`, `-ReportPath "C:\out.txt"`, `-Pin CODE`.
+
+## PIN mode (like Ocean)
+
+Staff open the dashboard, type the staff key, and make a scan PIN. They give the player this line:
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/kashmoney7k-spec/sage-ss/main/SageSS.ps1'))) -Pin ABCD2345"
+```
+
+- The player pastes the line in Command Prompt. The scanner checks the PIN, runs the scan, and sends the report to the dashboard.
+- A PIN works once and expires after 7 days.
+- The dashboard shows the verdict (evidence found / needs review / no cheat evidence), the high and warning counts, and the full report.
+- The player sees that the report will be sent to staff. The report is saved on the Desktop too.
+- The server code is in `cloud/worker.js` (Cloudflare Worker + D1). See `cloud/README.md`.
 
 ## Notes
 
