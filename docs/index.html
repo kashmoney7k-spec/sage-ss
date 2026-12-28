@@ -107,16 +107,12 @@
     <span class="pill"><b>Free</b> &middot; one PowerShell script &middot; read-only</span>
     <h1>Find the cheat on a player's PC. <em>Show the proof.</em></h1>
     <p class="lead">SageSS is a screenshare scanner for Minecraft server staff. Staff make a one-time code. The player pastes the scan line in Command Prompt. The scan checks the PC for cheat mods, cheat clients, injection and the traces they leave, then sends the report to the staff dashboard.</p>
-    <div class="cmdbox"><code id="cmd">powershell -NoProfile -ExecutionPolicy Bypass -Command "&amp; ([scriptblock]::Create((Invoke-RestMethod 'https://sage.sagess.workers.dev/SageSS.ps1'))) -Pin ABCD2345"</code></div>
+    <div class="cmdbox"><code>Scan lines are made by staff. Open the dashboard, press Create PIN, and send the player the line it shows.</code></div>
     <div class="row">
-      <button class="btn btn-primary" id="copyBtn">Copy command</button>
-      <a class="btn btn-ghost" href="https://sage.sagess.workers.dev/SageSS.ps1" target="_blank" rel="noopener">View the script</a>
-      <span class="copied" id="copied"></span>
-    </div>
-    <div class="row" style="margin-top: 14px;">
       <a class="btn btn-primary" href="/staff">Open staff dashboard</a>
-      <span style="color: var(--muted); font-size: 13px;">Staff key needed. Your scan line is made in the dashboard.</span>
+      <a class="btn btn-ghost" href="https://sage.sagess.workers.dev/SageSS.ps1" target="_blank" rel="noopener">View the script</a>
     </div>
+    <small>Staff key needed for the dashboard. There is no public scan code: every scan line has its own one-time code.</small>
     <small>Windows 10 / 11. Windows PowerShell 5.1 or PowerShell 7. Nothing on the PC is changed or deleted.</small>
   </div>
 </section>
@@ -206,15 +202,5 @@
   </div>
 </footer>
 
-<script>
-  var btn = document.getElementById('copyBtn');
-  var msg = document.getElementById('copied');
-  btn.onclick = function () {
-    var text = document.getElementById('cmd').textContent;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(function () { msg.textContent = 'Copied'; }, function () { msg.textContent = 'Copy failed. Select the text and copy it.'; });
-    } else { msg.textContent = 'Copy failed. Select the text and copy it.'; }
-  };
-</script>
 </body>
 </html>
