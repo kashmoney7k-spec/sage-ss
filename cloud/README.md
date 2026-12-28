@@ -4,7 +4,7 @@ Small Cloudflare Worker + D1 database. It serves the staff dashboard and stores 
 
 - `worker.js` - the whole server: dashboard page, API, and the table setup.
 - Staff key (`STAFF_KEY` secret) protects the dashboard and API. A read-only `VIEW_KEY` can view results only.
-- Free scans are limited to 1 per PC. The PC ID is a SHA-256 hash of the Windows MachineGuid, stored in the D1 table `free_scans`.
+- Free scans are limited to 1 per PC and need a player login token. The PC ID is a SHA-256 hash of the Windows MachineGuid, stored in the D1 table `free_scans`. Player accounts are in the D1 table `players` (password stored as a PBKDF2-SHA256 hash with a salt, never in plain text).
 - Player side needs only the PIN. A PIN works once and expires after 7 days.
 
 ## API
@@ -14,15 +14,17 @@ Small Cloudflare Worker + D1 database. It serves the staff dashboard and stores 
 | GET | `/` | anyone | Staff dashboard page |
 | GET | `/api/pin?pin=CODE` | scanner | Is the PIN real and unused? |
 | POST | `/api/upload` | scanner | Send `{pin, report, verdict, highs, warns, pc, user, version}` |
-| GET | `/api/free?mid=ID` | scanner | Does this PC still have its 1 free scan? |
-| POST | `/api/free` | scanner | Send the free scan `{mid, report, verdict, highs, warns, pc, user, version}`. Works once per PC ID |
+| POST | `/api/player/register` | anyone | Make a player account `{username, password}`. Returns `{token}` |
+| POST | `/api/player/login` | anyone | Log in `{username, password}`. Returns `{token}` |
+| GET | `/api/free?mid=ID&token=TOKEN` | scanner | Does this PC still have its 1 free scan? |
+| POST | `/api/free` | scanner | Send the free scan `{mid, token, report, verdict, highs, warns, pc, user, version}`. Works once per PC ID |
 | GET | `/api/pins` | staff key | List scans (no report text) |
 | POST | `/api/pins` | staff key | Make a PIN, body `{note}` |
 | GET | `/api/report?pin=CODE` | staff key | Full report of one scan |
 | DELETE | `/api/pins?pin=CODE` | staff key | Delete a scan |
 | GET | `/api/free-list` | staff key | List free scans (no report text) |
 | GET | `/api/free-report?mid=ID` | staff key | Full report of one free scan |
-| DELETE | `/api/free-scan?mid=ID` | staff key | Reset a PC so it gets its free scan again |
+| DELETE | `/api/free-scan?mid=ID` | staff key | Reset a PC so it gets its free scan again (player login is not changed) |
 
 Staff key goes in the `x-staff-key` header.
 

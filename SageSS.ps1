@@ -12,10 +12,11 @@ param(
     [switch]$NoPause,
     [string]$ModsPath = '',
     [string]$ReportPath = '',
-    [string]$Pin = ''
+    [string]$Pin = '',
+    [string]$Token = ''
 )
 
-$script:Version = '1.10.0'
+$script:Version = '1.11.0'
 $script:SelfUrl = 'https://sage.sagess.workers.dev/SageSS.ps1'
 # Staff dashboard server for -Pin mode.
 $script:PinServer = 'https://sage.sagess.workers.dev'
@@ -3047,7 +3048,7 @@ function Show-Banner {
     Out-Line ("  Time: {0}   Admin: {1}" -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $adm) -Color 'White'
     if (-not $script:IsAdmin) { Out-Line '  [ i] Security log and Prefetch checks work best in an admin window.' -Color 'Yellow' }
     if ($Pin) { Out-Line ("  PIN: {0}   The full scan report will be sent to staff." -f $Pin) -Color 'Yellow' }
-    elseif ($script:FreeScan) { Out-Line '  FREE SCAN: 1 free scan per PC. The report will be sent to the staff dashboard.' -Color 'Yellow' }
+    elseif ($script:FreeScan) { Out-Line ("  FREE SCAN: 1 per PC. Player: {0}. The report will be sent to the staff dashboard." -f $script:FreePlayer) -Color 'Yellow' }
 }
 
 function Invoke-SelfElevate {
@@ -3061,9 +3062,11 @@ function Invoke-SelfElevate {
         if ($ModsPath) { $psArgs += " -ModsPath `"$ModsPath`"" }
         if ($ReportPath) { $psArgs += " -ReportPath `"$ReportPath`"" }
         if ($Pin) { $psArgs += " -Pin $Pin" }
+        if ($Token) { $psArgs += " -Token $Token" }
     } elseif ($script:SelfUrl -and $script:SelfUrl -notmatch 'USER/REPO') {
         $psArgs = "-NoProfile -ExecutionPolicy Bypass -Command `"Invoke-Expression (Invoke-RestMethod '$($script:SelfUrl)')`""
         if ($Pin) { $psArgs = "-NoProfile -ExecutionPolicy Bypass -Command `"& ([scriptblock]::Create((Invoke-RestMethod '$($script:SelfUrl)'))) -Pin $Pin`"" }
+        elseif ($Token) { $psArgs = "-NoProfile -ExecutionPolicy Bypass -Command `"& ([scriptblock]::Create((Invoke-RestMethod '$($script:SelfUrl)'))) -Token $Token`"" }
     }
     if (-not $psArgs) { return }
     Write-Host '  Asking for administrator rights. A new Command Prompt window will open...' -ForegroundColor Yellow
@@ -3122,21 +3125,25 @@ function Get-PcId {
 }
 
 function Test-FreeScan {
-    param([string]$Mid)
-    $url = ($script:PinServer.TrimEnd('/') + '/api/free?mid=' + [Uri]::EscapeDataString($Mid))
+    param([string]$Mid, [string]$PlayerToken)
+    $url = ($script:PinServer.TrimEnd('/') + '/api/free?mid=' + [Uri]::EscapeDataString($Mid) + '&token=' + [Uri]::EscapeDataString($PlayerToken))
     try {
         $r = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 20 -ErrorAction Stop
         if (-not $r.available) { return @{ Ok = $false; Message = 'This PC already used its free scan. Ask staff for a scan code (-Pin CODE).' } }
-        return @{ Ok = $true; Message = '' }
+        return @{ Ok = $true; Message = ''; Player = [string]$r.player }
     } catch {
+        $status = 0
+        try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch { }
+        if ($status -eq 401) { return @{ Ok = $false; Message = 'Your player login is not valid any more. Log in on the website and copy your scan line again.' } }
         return @{ Ok = $false; Message = ('Could not reach the staff server: ' + $_.Exception.Message) }
     }
 }
 
 function Send-FreeReport {
-    param([string]$Mid, [string]$ReportText, [string]$Verdict, [int]$Highs, [int]$Warns)
+    param([string]$Mid, [string]$PlayerToken, [string]$ReportText, [string]$Verdict, [int]$Highs, [int]$Warns)
     $payload = @{
         mid = $Mid
+        token = $PlayerToken
         report = $ReportText
         verdict = $Verdict
         highs = $Highs
@@ -3238,10 +3245,12 @@ if (-not $env:SAGESS_TEST -and -not (Test-StartedFromCmd)) {
     exit 1
 }
 
-# Every scan needs either a one-time code from staff, or the 1 free scan per PC.
-# (SAGESS_TEST skips this for local tests.)
+# Every scan needs either a one-time code from staff (-Pin), or a player login
+# for the 1 free scan per PC (-Token). (SAGESS_TEST skips this for local tests.)
 $script:FreeScan = $false
 $script:FreeMid = ''
+$script:FreeToken = ''
+$script:FreePlayer = ''
 if (-not $env:SAGESS_TEST) {
     if ($Pin) {
         $Pin = $Pin.Trim().ToUpperInvariant()
@@ -3254,13 +3263,14 @@ if (-not $env:SAGESS_TEST) {
             else { Write-Host ('  ' + $chk.Message) -ForegroundColor Red }
         }
         if (-not $pinOk) { Write-Host '  Scan not started.' -ForegroundColor Yellow; exit 1 }
-    } else {
+    } elseif ($Token) {
         if (-not $script:PinServer) {
             Write-Host '  The scan server is not set up yet. Ask staff.' -ForegroundColor Red
             exit 1
         }
+        $script:FreeToken = $Token.Trim()
         $script:FreeMid = Get-PcId
-        $freeChk = Test-FreeScan -Mid $script:FreeMid
+        $freeChk = Test-FreeScan -Mid $script:FreeMid -PlayerToken $script:FreeToken
         if (-not $freeChk.Ok) {
             Write-Host ''
             Write-Host ('  ' + $freeChk.Message) -ForegroundColor Red
@@ -3268,7 +3278,15 @@ if (-not $env:SAGESS_TEST) {
             Write-Host ''
             exit 1
         }
+        $script:FreePlayer = [string]$freeChk.Player
         $script:FreeScan = $true
+    } else {
+        Write-Host ''
+        Write-Host '  SageSS needs a scan line.' -ForegroundColor Red
+        Write-Host '  Free scan: log in at https://sage.sagess.workers.dev, copy your scan line, and paste it in Command Prompt.' -ForegroundColor Yellow
+        Write-Host '  Or ask staff for their scan line with -Pin CODE.' -ForegroundColor Yellow
+        Write-Host ''
+        exit 1
     }
 }
 
@@ -3362,7 +3380,7 @@ elseif ($script:FreeScan) {
     Out-Line ''
     Out-Line '  Sending free scan report to the staff dashboard...' -Color 'Cyan'
     try {
-        $sent = Send-FreeReport -Mid $script:FreeMid -ReportText ($script:Report -join "`r`n") -Verdict $verdictTxt -Highs $badCount -Warns $warnCount
+        $sent = Send-FreeReport -Mid $script:FreeMid -PlayerToken $script:FreeToken -ReportText ($script:Report -join "`r`n") -Verdict $verdictTxt -Highs $badCount -Warns $warnCount
         if ($sent -and $sent.ok) { Out-Line '  Free scan report sent. This PC has used its 1 free scan. You can close this window.' -Color 'Green' }
         else { Out-Line '  The server did not confirm the upload. Send the saved report file to staff by hand.' -Color 'Yellow' }
     } catch {

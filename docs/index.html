@@ -60,6 +60,10 @@
   .t-green { color: var(--green); }
   .t-blue { color: #8ab4ff; }
   .t-amber { color: var(--amber); }
+  .hidden { display: none !important; }
+  .msg-err { color: var(--red); font-size: 14px; min-height: 20px; margin: 10px 0 0; }
+  .msg-ok { color: var(--green); }
+  #player input { background: var(--panel2); border: 1px solid var(--line); color: var(--text); border-radius: 8px; padding: 10px 12px; font: inherit; flex: 1 1 180px; }
   .steps { counter-reset: s; display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
   .step { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; position: relative; }
   .step::before { counter-increment: s; content: counter(s, decimal-leading-zero); font: 800 13px Consolas, monospace; color: var(--red); display: block; margin-bottom: 8px; }
@@ -99,6 +103,7 @@
     <div class="brand">SAGE<em>SS</em></div>
     <nav>
       <a href="#checks">What it checks</a>
+      <a href="#player">Player login</a>
       <a href="#sim">Simulation</a>
       <a href="#how">How it works</a>
       <a href="#pin">Staff PIN</a>
@@ -112,16 +117,96 @@
     <span class="pill"><b>Free</b> &middot; one PowerShell script &middot; read-only</span>
     <h1>Find the cheat on a player's PC. <em>Show the proof.</em></h1>
     <p class="lead">SageSS is a screenshare scanner for Minecraft server staff. Staff make a one-time code. The player pastes the scan line in Command Prompt. The scan checks the PC for cheat mods, cheat clients, injection and the traces they leave, then sends the report to the staff dashboard.</p>
-    <div class="cmdbox"><code>Free scan (1 per PC, no code): powershell -NoProfile -ExecutionPolicy Bypass -Command "&amp; ([scriptblock]::Create((Invoke-RestMethod 'https://sage.sagess.workers.dev/SageSS.ps1')))"</code></div>
+    <div class="cmdbox"><code>Free scan: <a href="#player">log in below</a>, then copy your scan line. 1 free scan per PC.</code></div>
     <div class="cmdbox"><code>Staff scan: open the dashboard, press Create PIN, and send the player the line it shows. The line has -Pin CODE at the end.</code></div>
     <div class="row">
       <a class="btn btn-primary" href="/staff">Open staff dashboard</a>
       <a class="btn btn-ghost" href="https://sage.sagess.workers.dev/SageSS.ps1" target="_blank" rel="noopener">View the script</a>
     </div>
-    <small>Each PC gets 1 free scan without a code. Staff scans need a one-time code from the dashboard.</small>
+    <small>Each PC gets 1 free scan with a free player account. Staff scans need a one-time code from the dashboard.</small>
     <small>Windows 10 / 11. Windows PowerShell 5.1 or PowerShell 7. Nothing on the PC is changed or deleted.</small>
   </div>
 </section>
+
+<section id="player">
+  <div class="wrap">
+    <h2>Player login</h2>
+    <p class="sub">Make a free player account to get your 1 free scan. Use a username and a password you do not use anywhere else. Staff do not see your password.</p>
+    <div class="card" id="playerAuth">
+      <div class="row">
+        <input id="pUser" maxlength="20" placeholder="Username (3-20 letters, numbers, _)" autocomplete="username">
+        <input id="pPass" type="password" placeholder="Password (6+ characters)" autocomplete="current-password">
+      </div>
+      <div class="row" style="margin-top: 10px;">
+        <button class="btn btn-primary" id="pLogin" type="button">Log in</button>
+        <button class="btn btn-ghost" id="pRegister" type="button">Create account</button>
+      </div>
+      <p id="pMsg" class="msg-err"></p>
+    </div>
+    <div class="card hidden" id="playerBox">
+      <p>Logged in as <b id="pWho"></b>. <button class="btn btn-ghost" id="pOut" type="button" style="padding:4px 10px;font-size:13px;">Sign out</button></p>
+      <p>Paste this line in Command Prompt (cmd). It gives 1 free scan on this PC. The report goes to the staff dashboard.</p>
+      <div class="cmdbox"><code id="pCmd"></code></div>
+      <div class="row"><button class="btn btn-primary" id="pCopy" type="button">Copy scan line</button><span class="copied" id="pCopied"></span></div>
+      <p class="sub" style="margin:10px 0 0;">After the free scan on this PC, ask staff for a scan code. Keep your password private: anyone with it can get your scan line.</p>
+    </div>
+  </div>
+</section>
+
+<script>
+(function () {
+  var SITE = 'https://sage.sagess.workers.dev';
+  var cmdBase = "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& ([scriptblock]::Create((Invoke-RestMethod '" + SITE + "/SageSS.ps1'))) -Token ";
+  var LS = 'sagess_player';
+  function $(id) { return document.getElementById(id); }
+  function showMsg(t, ok) { $('pMsg').textContent = t || ''; $('pMsg').className = ok ? 'msg-err msg-ok' : 'msg-err'; }
+  function showPlayer(token, name) {
+    $('playerAuth').classList.add('hidden');
+    $('playerBox').classList.remove('hidden');
+    $('pWho').textContent = name;
+    $('pCmd').textContent = cmdBase + token + '"';
+    $('pCopied').textContent = '';
+  }
+  function post(path, data) {
+    return fetch(SITE + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) { throw new Error(d.error || ('Error ' + r.status)); }
+        return d;
+      });
+    });
+  }
+  function submit(path) {
+    var u = $('pUser').value.trim(), p = $('pPass').value;
+    if (!u || !p) { showMsg('Type a username and a password.'); return; }
+    showMsg('Please wait...', true);
+    post(path, { username: u, password: p }).then(function (d) {
+      try { localStorage.setItem(LS, JSON.stringify({ token: d.token, username: d.username })); } catch (e) { }
+      $('pPass').value = '';
+      showMsg('');
+      showPlayer(d.token, d.username);
+    }).catch(function (e) { showMsg(e.message); });
+  }
+  $('pLogin').onclick = function () { submit('/api/player/login'); };
+  $('pRegister').onclick = function () { submit('/api/player/register'); };
+  $('pPass').onkeydown = function (ev) { if (ev.key === 'Enter') $('pLogin').click(); };
+  $('pOut').onclick = function () {
+    try { localStorage.removeItem(LS); } catch (e) { }
+    $('playerBox').classList.add('hidden');
+    $('playerAuth').classList.remove('hidden');
+    showMsg('');
+  };
+  $('pCopy').onclick = function () {
+    var t = $('pCmd').textContent;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(t).then(function () { $('pCopied').textContent = 'Copied'; }, function () { $('pCopied').textContent = 'Copy failed. Select the line and copy it by hand.'; });
+    } else { $('pCopied').textContent = 'Copy failed. Select the line and copy it by hand.'; }
+  };
+  try {
+    var saved = JSON.parse(localStorage.getItem(LS) || 'null');
+    if (saved && saved.token) showPlayer(saved.token, saved.username || 'Player');
+  } catch (e) { }
+})();
+</script>
 
 <section id="checks">
   <div class="wrap">
@@ -261,7 +346,7 @@
 <section id="pin">
   <div class="wrap">
     <h2>Staff PIN mode</h2>
-    <p class="sub">Like Ocean: staff make a PIN, the player runs the scan with it, and the report arrives on the staff dashboard. Every staff scan needs a valid code. Each PC also gets 1 free scan without a code, and that report arrives on the dashboard too. <a href="/staff">Open the dashboard</a>.</p>
+    <p class="sub">Like Ocean: staff make a PIN, the player runs the scan with it, and the report arrives on the staff dashboard. Every staff scan needs a valid code. Each PC also gets 1 free scan with a free player login, and that report arrives on the dashboard too. <a href="/staff">Open the dashboard</a>.</p>
     <div class="grid">
       <div class="card"><span class="tag t-blue">Staff</span><h3>Make a PIN</h3><p>Open the dashboard, type the staff key, and press Create PIN. Add the player's name.</p></div>
       <div class="card"><span class="tag t-blue">Player</span><h3>Run with the PIN</h3><p>Staff send one line with <code>-Pin CODE</code>. The player pastes it in Command Prompt. The PIN works once and expires after 7 days.</p></div>
@@ -274,7 +359,7 @@
   <div class="wrap">
     <h2>Questions</h2>
     <div class="faq" style="margin-top: 24px;">
-      <div class="card"><h3>Is it free?</h3><p>Yes. Every PC gets 1 free scan without a code. Paste the free scan line from the top of this page in Command Prompt. After that, ask staff for a scan code.</p></div>
+      <div class="card"><h3>Is it free?</h3><p>Yes. Make a free player account on this page to get your scan line. Each PC gets 1 free scan. After that, ask staff for a scan code.</p></div>
       <div class="card"><h3>Does it change the PC?</h3><p>No. It only reads. It does not delete, block or change anything. With a PIN it sends the report text to staff.</p></div>
       <div class="card"><h3>Is a finding proof?</h3><p>No. SageSS shows evidence and traces. Always check every flagged item by hand, and hear the player first.</p></div>
       <div class="card"><h3>What if the player deleted the cheat?</h3><p>Windows keeps records of what ran and which files were opened, so old files still show in Prefetch, caches, jump lists and crash reports.</p></div>

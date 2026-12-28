@@ -52,7 +52,7 @@ It is read-only. It does not change or delete anything. With `-Pin` it also send
 
 **Run it from Command Prompt (`cmd.exe`) only.** If the tool is started from a PowerShell window or another host, it stops and shows a message.
 
-Each PC gets 1 free scan without a code. Staff scans need a one-time code from staff.
+Each PC gets 1 free scan with a free player login. Staff scans need a one-time code from staff.
 
 1. Staff open the dashboard: https://sage.sagess.workers.dev/staff (staff key, kept on the staff PC). Website: https://sage.sagess.workers.dev
 2. Press **Create PIN** and add the player's name.
@@ -63,7 +63,7 @@ Each PC gets 1 free scan without a code. Staff scans need a one-time code from s
 powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Invoke-RestMethod 'https://sage.sagess.workers.dev/SageSS.ps1'))) -Pin ABCD2345"
 ```
 
-Without a code, the tool runs the 1 free scan for that PC. The free scan is tied to the PC (hash of the Windows MachineGuid). After that, running without a code stops and asks for one. A code works once and expires after 7 days.
+Without a code, the tool needs `-Token` from a player login. A code works once and expires after 7 days.
 
 When the tool needs admin rights, it opens a new Command Prompt window and runs itself there.
 
@@ -73,13 +73,14 @@ Local use (type this in Command Prompt, from the folder with `SageSS.ps1`):
 powershell -NoProfile -ExecutionPolicy Bypass -File SageSS.ps1
 ```
 
-Switches: `-ModsOnly`, `-SystemOnly`, `-NoReport`, `-NoElevate`, `-NoPause`, `-ModsPath "D:\mc\mods"`, `-ReportPath "C:\out.txt"`, `-Pin CODE`.
+Switches: `-ModsOnly`, `-SystemOnly`, `-NoReport`, `-NoElevate`, `-NoPause`, `-ModsPath "D:\mc\mods"`, `-ReportPath "C:\out.txt"`, `-Pin CODE`, `-Token PLAYERTOKEN`.
 
-## Free scan (1 per PC)
+## Free scan (1 per PC, player login)
 
-- Run the tool with no `-Pin`. It asks the server if this PC still has its free scan.
-- After the scan, the report is sent to the dashboard under **Free scans** and the PC is marked as used.
-- A second run on the same PC without a code is refused. A staff PIN works on any PC.
+- The player makes a free account on the website (username + password). The site shows their scan line with `-Token` (their personal token).
+- Run the tool with `-Token`. It asks the server if this PC still has its free scan and if the token is valid.
+- After the scan, the report is sent to the dashboard under **Free scans** with the player name, and the PC is marked as used.
+- A second run on the same PC is refused. A staff PIN works on any PC.
 
 ## PIN mode (like Ocean)
 

@@ -50,21 +50,74 @@ const freeReady = new WeakMap();
 function ensureFreeSchema(env) {
   const db = env.DB;
   if (!freeReady.has(db)) {
-    freeReady.set(db, db.prepare(
-      'CREATE TABLE IF NOT EXISTS free_scans (' +
-      'mid TEXT PRIMARY KEY, ' +
-      'used_at TEXT NOT NULL, ' +
-      'verdict TEXT, ' +
-      'highs INTEGER, ' +
-      'warns INTEGER, ' +
-      'pc TEXT, ' +
-      'username TEXT, ' +
-      'scanner_version TEXT, ' +
-      'ip TEXT, ' +
-      'report TEXT)'
-    ).run());
+    freeReady.set(db, (async function () {
+      await db.prepare(
+        'CREATE TABLE IF NOT EXISTS free_scans (' +
+        'mid TEXT PRIMARY KEY, ' +
+        'used_at TEXT NOT NULL, ' +
+        'verdict TEXT, ' +
+        'highs INTEGER, ' +
+        'warns INTEGER, ' +
+        'pc TEXT, ' +
+        'username TEXT, ' +
+        'player TEXT, ' +
+        'scanner_version TEXT, ' +
+        'ip TEXT, ' +
+        'report TEXT)'
+      ).run();
+      try { await db.prepare('ALTER TABLE free_scans ADD COLUMN player TEXT').run(); } catch (e) { }
+      await db.prepare(
+        'CREATE TABLE IF NOT EXISTS players (' +
+        'username TEXT PRIMARY KEY, ' +
+        'token TEXT NOT NULL UNIQUE, ' +
+        'pw_salt TEXT NOT NULL, ' +
+        'pw_hash TEXT NOT NULL, ' +
+        'created_at TEXT NOT NULL)'
+      ).run();
+    })());
   }
   return freeReady.get(db);
+}
+
+function bytesToHex(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += bytes[i].toString(16).padStart(2, '0');
+  return s;
+}
+
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+function makeToken() {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+function makeSalt() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+async function hashPassword(pw, saltHex) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: hexToBytes(saltHex), iterations: 100000, hash: 'SHA-256' }, key, 256);
+  return bytesToHex(new Uint8Array(bits));
+}
+
+function cleanUsername(v) {
+  return String(v || '').trim().toLowerCase();
+}
+
+async function getPlayerByToken(env, token) {
+  const t = String(token || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{32,64}$/.test(t)) return null;
+  const row = await env.DB.prepare('SELECT username, token FROM players WHERE token = ?').bind(t).first();
+  return row || null;
 }
 
 function cleanMid(v) {
@@ -169,18 +222,55 @@ async function handle(request, env) {
     return json({ ok: true });
   }
 
+  if (path === '/api/player/register' && request.method === 'POST') {
+    // Public: make a player account. Needed for the free scan.
+    let body;
+    try { body = await request.json(); } catch { return json({ error: 'Bad request' }, 400); }
+    const username = cleanUsername(body.username);
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!/^[a-z0-9_]{3,20}$/.test(username)) return json({ error: 'Username: 3 to 20 letters, numbers or _' }, 400);
+    if (password.length < 6 || password.length > 100) return json({ error: 'Password: 6 to 100 characters' }, 400);
+    const found = await env.DB.prepare('SELECT username FROM players WHERE username = ?').bind(username).first();
+    if (found) return json({ error: 'That username is taken.' }, 409);
+    const salt = makeSalt();
+    const hash = await hashPassword(password, salt);
+    const token = makeToken();
+    try {
+      await env.DB.prepare('INSERT INTO players (username, token, pw_salt, pw_hash, created_at) VALUES (?, ?, ?, ?, ?)').bind(username, token, salt, hash, new Date().toISOString()).run();
+    } catch (e) {
+      return json({ error: 'That username is taken.' }, 409);
+    }
+    return json({ ok: true, username: username, token: token });
+  }
+
+  if (path === '/api/player/login' && request.method === 'POST') {
+    let body;
+    try { body = await request.json(); } catch { return json({ error: 'Bad request' }, 400); }
+    const username = cleanUsername(body.username);
+    const password = typeof body.password === 'string' ? body.password : '';
+    const row = await env.DB.prepare('SELECT username, token, pw_salt, pw_hash FROM players WHERE username = ?').bind(username).first();
+    if (!row) return json({ error: 'Wrong username or password.' }, 401);
+    const hash = await hashPassword(password, row.pw_salt);
+    if (!safeEqual(hash, row.pw_hash)) return json({ error: 'Wrong username or password.' }, 401);
+    return json({ ok: true, username: row.username, token: row.token });
+  }
+
   if (path === '/api/free' && request.method === 'GET') {
-    // Public: has this PC already used its 1 free scan?
+    // Public with a player token: has this PC already used its 1 free scan?
     const mid = cleanMid(url.searchParams.get('mid'));
     if (!mid) return json({ available: false, error: 'Bad PC id' }, 400);
+    const player = await getPlayerByToken(env, url.searchParams.get('token'));
+    if (!player) return json({ available: false, error: 'Wrong player token. Log in on the website again.' }, 401);
     const row = await env.DB.prepare('SELECT mid FROM free_scans WHERE mid = ?').bind(mid).first();
-    return json({ available: !row });
+    return json({ available: !row, player: player.username });
   }
 
   if (path === '/api/free' && request.method === 'POST') {
-    // Public: send the 1 free scan report for this PC. Works once per PC.
+    // Public with a player token: send the 1 free scan report for this PC.
     let body;
     try { body = await request.json(); } catch { return json({ error: 'Bad request' }, 400); }
+    const player = await getPlayerByToken(env, body.token);
+    if (!player) return json({ error: 'Wrong player token. Log in on the website again.' }, 401);
     const mid = cleanMid(body.mid);
     if (!mid) return json({ error: 'Bad PC id' }, 400);
     const report = typeof body.report === 'string' ? body.report : '';
@@ -192,13 +282,13 @@ async function handle(request, env) {
     const cut = (v, n) => String(v == null ? '' : v).slice(0, n);
     const now = new Date().toISOString();
     const found = await env.DB.prepare('SELECT mid FROM free_scans WHERE mid = ?').bind(mid).first();
-    if (found) return json({ error: 'This PC already used its free scan. Ask staff for a new scan code.' }, 409);
+    if (found) return json({ error: 'This PC already used its free scan. Ask staff for a scan code.' }, 409);
     try {
       await env.DB.prepare(
-        'INSERT INTO free_scans (mid, used_at, verdict, highs, warns, pc, username, scanner_version, ip, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      ).bind(mid, now, verdict, highs, warns, cut(body.pc, 80), cut(body.user, 120), cut(body.version, 20), cut(request.headers.get('cf-connecting-ip') || '', 60), report).run();
+        'INSERT INTO free_scans (mid, used_at, verdict, highs, warns, pc, username, player, scanner_version, ip, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).bind(mid, now, verdict, highs, warns, cut(body.pc, 80), cut(body.user, 120), player.username, cut(body.version, 20), cut(request.headers.get('cf-connecting-ip') || '', 60), report).run();
     } catch (e) {
-      return json({ error: 'This PC already used its free scan. Ask staff for a new scan code.' }, 409);
+      return json({ error: 'This PC already used its free scan. Ask staff for a scan code.' }, 409);
     }
     return json({ ok: true });
   }
@@ -223,7 +313,7 @@ async function handle(request, env) {
   }
 
   if (path === '/api/free-list' && request.method === 'GET') {
-    const all = await env.DB.prepare('SELECT mid, used_at, verdict, highs, warns, pc, username, scanner_version FROM free_scans ORDER BY used_at DESC LIMIT 300').all();
+    const all = await env.DB.prepare('SELECT mid, used_at, verdict, highs, warns, pc, username, player, scanner_version FROM free_scans ORDER BY used_at DESC LIMIT 300').all();
     return json({ scans: all.results || [] });
   }
 
@@ -414,9 +504,9 @@ function loadFree() {
     $('freeMsg').textContent = scans.length ? '' : 'No free scans yet.';
     var h = '';
     if (scans.length) {
-      h += '<table><thead><tr><th>PC ID</th><th>PC</th><th>User</th><th>When</th><th>Status</th><th class="num">High</th><th class="num">Warn</th><th></th></tr></thead><tbody>';
+      h += '<table><thead><tr><th>Player</th><th>PC</th><th>Windows user</th><th>When</th><th>Status</th><th class="num">High</th><th class="num">Warn</th><th></th></tr></thead><tbody>';
       scans.forEach(function (s) {
-        h += '<tr><td class="mono">' + esc(String(s.mid || '').slice(0, 8)) + '</td><td>' + esc(s.pc || '-') + '</td><td>' + esc(s.username || '-') + '</td><td>' + esc(fmtTime(s.used_at)) + '</td><td>' + freeBadge(s) + '</td><td class="num">' + (s.highs == null ? '-' : s.highs) + '</td><td class="num">' + (s.warns == null ? '-' : s.warns) + '</td><td><button class="small" data-fmid="' + esc(s.mid) + '">View report</button>' + (role === 'full' ? ' <button class="ghost small" data-freset="' + esc(s.mid) + '">Reset</button>' : '') + '</td></tr>';
+        h += '<tr><td>' + esc(s.player || '-') + '</td><td>' + esc(s.pc || '-') + '</td><td>' + esc(s.username || '-') + '</td><td>' + esc(fmtTime(s.used_at)) + '</td><td>' + freeBadge(s) + '</td><td class="num">' + (s.highs == null ? '-' : s.highs) + '</td><td class="num">' + (s.warns == null ? '-' : s.warns) + '</td><td><button class="small" data-fmid="' + esc(s.mid) + '">View report</button>' + (role === 'full' ? ' <button class="ghost small" data-freset="' + esc(s.mid) + '">Reset</button>' : '') + '</td></tr>';
       });
       h += '</tbody></table>';
     }
@@ -443,7 +533,7 @@ function openFreeReport(mid) {
   api('/api/free-report?mid=' + encodeURIComponent(mid)).then(function (d) {
     var s = d.scan;
     $('reportTitle').textContent = 'Free scan ' + (s.pc || '') + (s.username ? ' - ' + s.username : '');
-    $('reportMeta').innerHTML = '<p>' + freeBadge(s) + ' &nbsp; High: ' + (s.highs == null ? '-' : s.highs) + ' &nbsp; Warn: ' + (s.warns == null ? '-' : s.warns) + ' &nbsp; PC: ' + esc(s.pc || '-') + ' &nbsp; User: ' + esc(s.username || '-') + ' &nbsp; Scanner: ' + esc(s.scanner_version || '-') + ' &nbsp; Sent: ' + esc(fmtTime(s.used_at)) + '</p>';
+    $('reportMeta').innerHTML = '<p>' + freeBadge(s) + ' &nbsp; High: ' + (s.highs == null ? '-' : s.highs) + ' &nbsp; Warn: ' + (s.warns == null ? '-' : s.warns) + ' &nbsp; Player: ' + esc(s.player || '-') + ' &nbsp; PC: ' + esc(s.pc || '-') + ' &nbsp; User: ' + esc(s.username || '-') + ' &nbsp; Scanner: ' + esc(s.scanner_version || '-') + ' &nbsp; Sent: ' + esc(fmtTime(s.used_at)) + '</p>';
     $('reportText').textContent = s.report || '';
     $('reportCard').scrollIntoView({ behavior: 'smooth' });
   }).catch(function (e) { $('reportText').textContent = e.message; });
