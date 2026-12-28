@@ -114,6 +114,7 @@ function escapeRegex(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'
 function scrubReport(report, pc, user) {
   // Remove personal info from a report before it is stored or shown: names, paths, IPs, emails.
   let t = String(report || '');
+  t = t.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]');
   const full = String(user || '').trim();
   const uname = full.split('\\').pop();
   const dom = full.split('\\')[0];
@@ -123,7 +124,6 @@ function scrubReport(report, pc, user) {
   });
   t = t.replace(/([A-Za-z]:\\Users\\)[^\\\s"'<>|]+/gi, '$1[user]');
   t = t.replace(/\bUsers\\[^\\\s"'<>|]+/gi, 'Users\\[user]');
-  t = t.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]');
   t = t.replace(/\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b/g, '[mac]');
   t = t.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '[ip]');
   t = t.replace(/(?<![\w:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4})*::(?:[0-9A-Fa-f]{0,4}:?){0,7}(?![\w:])/g, '[ip]');

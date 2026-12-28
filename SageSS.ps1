@@ -41,13 +41,13 @@ function Protect-ReportText {
     param([string]$Text)
     if (-not $Text) { return $Text }
     $t = $Text
+    $t = [regex]::Replace($t, '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '[email]')
     foreach ($n in @(("$env:USERDOMAIN\$env:USERNAME"), $env:COMPUTERNAME, $env:USERDOMAIN, $env:USERNAME)) {
         $v = ([string]$n).Trim()
         if ($v.Length -ge 3) { $t = [regex]::Replace($t, '(?<![A-Za-z0-9_])' + [regex]::Escape($v) + '(?![A-Za-z0-9_])', '[hidden]', 'IgnoreCase') }
     }
     $t = [regex]::Replace($t, '(?i)([A-Za-z]:\\Users\\)[^\\\s"''<>|]+', '${1}[user]')
     $t = [regex]::Replace($t, '(?i)\bUsers\\[^\\\s"''<>|]+', 'Users\[user]')
-    $t = [regex]::Replace($t, '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '[email]')
     $t = [regex]::Replace($t, '\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b', '[mac]')
     $t = [regex]::Replace($t, '\b(?:\d{1,3}\.){3}\d{1,3}\b', '[ip]')
     $t = [regex]::Replace($t, '(?<![\w:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4})*::(?:[0-9A-Fa-f]{0,4}:?){0,7}(?![\w:])', '[ip]')
