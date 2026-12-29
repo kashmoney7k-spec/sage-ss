@@ -16,7 +16,7 @@ param(
     [string]$Token = ''
 )
 
-$script:Version = '1.17.0'
+$script:Version = '1.18.0'
 $script:SelfUrl = 'https://sage.sagess.workers.dev/SageSS.ps1'
 # Staff dashboard server for -Pin mode.
 $script:PinServer = 'https://sage.sagess.workers.dev'
@@ -2092,6 +2092,7 @@ function Get-JavaProcesses {
 }
 
 function Invoke-ProcessChecks {
+    param($Layout)
     Out-Section 'Running processes and Java'
     $procRx = [regex]::new('(?i)(autoclick|autoclicker|cheatengine|cheat engine|processhacker|x64dbg|autohotkey|tinytask|xmousebuttoncontrol|mouse ?recorder|injector|macro)', [Text.RegularExpressions.RegexOptions]::Compiled)
     $hitCount = 0
@@ -2108,10 +2109,18 @@ function Invoke-ProcessChecks {
                 $fHits = @(Get-AllHits ([IO.Path]::GetFileName($path)))
                 if ($fHits.Count -gt 0) { Add-ActiveCheat (($fHits | Sort-Object Length -Descending)[0]) 'running program' }
             }
+            $proof = 'Path: ' + $path
+            if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+                try {
+                    $fi = Get-Item -LiteralPath $path -ErrorAction Stop
+                    $proof = "File: $path`nSize: $($fi.Length) bytes   Written: $($fi.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))"
+                    $proof += "`nSHA256: " + (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                } catch { }
+            }
             if ($pathHit -and -not ($pn -match $procRx) -and -not (Test-NameHits $pn)) {
-                Out-Finding Warn 'Processes' ("Program running from a cheat-named folder: {0}.exe  (PID {1})" -f $pn, $p.Id) ('Path: ' + $path)
+                Out-Finding Warn 'Processes' ("Program running from a cheat-named folder: {0}.exe  (PID {1})" -f $pn, $p.Id) $proof
             } else {
-                Out-Finding Warn 'Processes' ("Program running: {0}.exe  (PID {1})" -f $pn, $p.Id) ('Path: ' + $path)
+                Out-Finding Warn 'Processes' ("Program running: {0}.exe  (PID {1})" -f $pn, $p.Id) $proof
             }
         }
     }
@@ -2177,7 +2186,18 @@ function Invoke-ProcessChecks {
                     $mhHits = @(Get-AllHits ([IO.Path]::GetFileName($mh)))
                     if ($mhHits.Count -gt 0) { Add-ActiveCheat (($mhHits | Sort-Object Length -Descending)[0]) 'loaded in game' }
                 }
-                Out-Finding Bad 'Java' ("Cheat DLL loaded into the game process: {0}" -f $modHits.Count) (Join-Cap @($modHits | Select-Object -Unique | Select-Object -First 6) 140)
+                $dllLines = @()
+                foreach ($mh in @($modHits | Select-Object -Unique | Select-Object -First 6)) {
+                    $dl = 'File: ' + $mh
+                    if (Test-Path -LiteralPath $mh -PathType Leaf) {
+                        try {
+                            $dfi = Get-Item -LiteralPath $mh -ErrorAction Stop
+                            $dl += "  ($($dfi.Length) bytes, written $($dfi.LastWriteTime.ToString('yyyy-MM-dd HH:mm')), SHA256 " + (Get-FileHash -LiteralPath $mh -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() + ')'
+                        } catch { }
+                    } else { $dl += '  (file not found on disk)' }
+                    $dllLines += $dl
+                }
+                Out-Finding Bad 'Java' ("Cheat DLL loaded into the game process: {0}" -f $modHits.Count) ($dllLines -join "`n")
             } else {
                 Out-Line ("    [ok] Loaded DLL modules: {0}, none with cheat names" -f $mods.Count) -Color 'DarkGray'
             }
@@ -2193,7 +2213,14 @@ function Invoke-ProcessChecks {
                         $cnHits = @(Get-AllHits $cn)
                         if ($cnHits.Count -gt 0) { Add-ActiveCheat (($cnHits | Sort-Object Length -Descending)[0]) 'loaded in game' }
                     }
-                    Out-Finding Bad 'Java' ("Cheat class names loaded inside the running game: {0}" -f @($lr.Classes).Count) (Join-Cap @($lr.Classes | Select-Object -First 12) 150)
+                    $jarMap = @{}
+                    if ($Layout) { try { $jarMap = Find-ClassJar -ClassNames @($lr.Classes) -ModsFolders @($Layout.ModsFolders) } catch { } }
+                    $clsLines = @()
+                    foreach ($cn in @($lr.Classes | Select-Object -First 12)) {
+                        if ($jarMap.ContainsKey($cn)) { $clsLines += ($cn + '  ->  ' + $jarMap[$cn]) }
+                        else { $clsLines += ($cn + '  ->  (origin jar not found in the mods folders)') }
+                    }
+                    Out-Finding Bad 'Java' ("Cheat class names loaded inside the running game: {0}" -f @($lr.Classes).Count) ($clsLines -join "`n")
                 } else {
                     Out-Line '    [ok] No cheat class names in the loaded classes of the game' -Color 'DarkGray'
                 }
@@ -2248,9 +2275,11 @@ function Get-LoadedCheatClasses {
         $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($line in ($stdout -split "`r?`n")) {
             $s = ($line -replace '^[\|\-\s]+', '').Trim()
-            if (-not $s -or $s -notmatch '^([^/]+)/') { continue }
-            $cn = $matches[1]
-            if ($cn -match '^\[|^\(' -or $cn -eq 'java.lang.Object') { continue }
+            if (-not $s) { continue }
+            $tok = ($s -split '\s+')[0]
+            if ($tok -match '^\[|^\(' -or $tok -notmatch '^[A-Za-z_][A-Za-z0-9_$./]*$') { continue }
+            $cn = ($tok -replace '/', '.').TrimEnd('.')
+            if ($cn -match '^\[|^\(' -or $cn -eq 'java.lang.Object' -or $cn -notmatch '\.') { continue }
             # Skip the JDK, Minecraft and other standard libraries; these are not cheat code.
             if ($cn -match '^(java|javax|jdk|sun|com\.sun|net\.minecraft|net\.minecraftforge|net\.neoforged|net\.fabricmc|org\.spongepowered|cpw\.mods|org\.lwjgl|io\.netty|org\.apache|com\.google|it\.unimi|com\.mojang|me\.steinborn\.krypton)\.') { continue }
             if (@(Get-AllHits $cn).Count -gt 0) { [void]$set.Add($cn) }
@@ -2258,6 +2287,37 @@ function Get-LoadedCheatClasses {
         $res.Classes = @($set | Sort-Object)
         return $res
     } catch { return $res }
+}
+
+function Find-ClassJar {
+    # Maps a loaded class name to the JAR file in the mods folders that holds it.
+    param([string[]]$ClassNames, $ModsFolders)
+    $map = @{}
+    if (-not $ClassNames -or @($ClassNames).Count -eq 0 -or -not $ModsFolders) { return $map }
+    $want = @{}
+    foreach ($cn in @($ClassNames)) {
+        if (-not $cn) { continue }
+        $base = ($cn -replace '\$.*$', '')
+        $entry = ($base -replace '\.', '/') + '.class'
+        if (-not $want.ContainsKey($entry)) { $want[$entry] = [System.Collections.Generic.List[string]]::new() }
+        $want[$entry].Add($cn)
+    }
+    foreach ($mf in @($ModsFolders)) {
+        if (-not (Test-Path -LiteralPath $mf -PathType Container)) { continue }
+        foreach ($f in @(Get-ChildItem -LiteralPath $mf -Filter *.jar -File -ErrorAction SilentlyContinue)) {
+            if ($map.Count -ge @($ClassNames).Count) { break }
+            $zip = $null
+            try {
+                $zip = [IO.Compression.ZipFile]::OpenRead($f.FullName)
+                foreach ($entry in $zip.Entries) {
+                    if ($want.ContainsKey($entry.FullName)) {
+                        foreach ($cn in $want[$entry.FullName]) { if (-not $map.ContainsKey($cn)) { $map[$cn] = $f.FullName } }
+                    }
+                }
+            } catch { } finally { if ($zip) { try { $zip.Dispose() } catch { } } }
+        }
+    }
+    return $map
 }
 
 # --------------------------------------------- Minecraft discovery -------
@@ -2311,6 +2371,7 @@ function Get-MinecraftLayout {
         @{ Path = (Join-Path $env:APPDATA '.technic'); Label = 'Technic' },
         @{ Path = (Join-Path $env:APPDATA '.tlauncher'); Label = 'TLauncher' },
         @{ Path = (Join-Path $env:APPDATA '.lunarclient'); Label = 'Lunar Client' },
+        @{ Path = (Join-Path $env:USERPROFILE '.lunarclient'); Label = 'Lunar Client' },
         @{ Path = (Join-Path $env:APPDATA '.badlion'); Label = 'Badlion Client' },
         @{ Path = (Join-Path $env:APPDATA '.feather'); Label = 'Feather Client' },
         @{ Path = (Join-Path $env:USERPROFILE 'curseforge'); Label = 'CurseForge' }
@@ -2393,10 +2454,42 @@ function Get-MinecraftLayout {
     return [PSCustomObject]@{ Roots = $roots; ModsFolders = $modsFolders; Jars = $jars; VersionJars = $verJars }
 }
 
+function Get-MinecraftLogDirs {
+    # Game log folders for every launcher / instance found on this PC.
+    param($Roots, $Layout)
+    $dirs = [System.Collections.Generic.List[string]]::new()
+    $seen = @{}
+    $add = {
+        param([string]$d)
+        if (-not $d) { return }
+        $full = $d.TrimEnd('\')
+        $k = $full.ToLowerInvariant()
+        if ($seen.ContainsKey($k)) { return }
+        if (-not (Test-Path -LiteralPath $full -PathType Container)) { return }
+        $seen[$k] = $true
+        $dirs.Add($full)
+    }
+    foreach ($r in @($Roots)) {
+        $p = if ($r -is [string]) { $r } else { [string]$r.Path }
+        if (-not $p) { continue }
+        & $add (Join-Path $p 'logs')
+        & $add (Join-Path $p 'minecraft\logs')
+        & $add (Join-Path $p 'logs\game')
+    }
+    if ($Layout) {
+        foreach ($mf in @($Layout.ModsFolders)) {
+            $gd = Split-Path -Path $mf -Parent
+            if ($gd) { & $add (Join-Path $gd 'logs') }
+        }
+    }
+    return @($dirs)
+}
+
 function Invoke-MinecraftChecks {
-    param($Roots)
+    param($Roots, $Layout)
     Out-Section 'Minecraft installs, configs and logs'
     if (-not $script:SeenCmdHist) { $script:SeenCmdHist = @{} }
+    $script:SeenLogDirs = @{}
     if ($Roots.Count -eq 0) {
         Out-Finding Info 'Minecraft' 'No Minecraft folder found' 'If Minecraft is somewhere else, pass -ModsPath to scan that folder.'
         return
@@ -2492,7 +2585,12 @@ function Invoke-MinecraftChecks {
         }
 
         $logDir = Join-Path $root 'logs'
+        $rootLogDirs = [System.Collections.Generic.List[string]]::new()
+        foreach ($ld in @(Get-MinecraftLogDirs -Roots @($r) -Layout $Layout)) {
+            if (-not $script:SeenLogDirs.ContainsKey($ld.ToLowerInvariant())) { $script:SeenLogDirs[$ld.ToLowerInvariant()] = $true; $rootLogDirs.Add($ld) }
+        }
         foreach ($lname in @('latest.log', 'debug.log')) {
+          foreach ($logDir in $rootLogDirs) {
             $lp = Join-Path $logDir $lname
             if (-not (Test-Path -LiteralPath $lp)) { continue }
             try {
@@ -2509,11 +2607,12 @@ function Invoke-MinecraftChecks {
                     }
                 }
                 if ($hitKws.Count -gt 0) {
-                    Out-Finding Warn 'Logs' ("Cheat keyword(s) in {0}: {1}" -f $lname, (Join-Cap @($hitKws | Sort-Object) 70)) ($hitLines -join "`n")
+                    Out-Finding Warn 'Logs' ("Cheat keyword(s) in {0}: {1}  ({2})" -f $lname, (Join-Cap @($hitKws | Sort-Object) 70), $logDir) ($hitLines -join "`n")
                 } else {
-                    Out-Line ("  [ok] {0}: no cheat keywords in the last {1} lines" -f $lname, $tail.Count) -Color 'DarkGray'
+                    Out-Line ("  [ok] {0}: no cheat keywords in the last {1} lines  ({2})" -f $lname, $tail.Count, $logDir) -Color 'DarkGray'
                 }
             } catch { }
+          }
         }
         # Older game logs: cheat names can stay in logs from earlier sessions.
         $chist = Join-Path $root 'command_history.txt'
@@ -2537,7 +2636,7 @@ function Invoke-MinecraftChecks {
             } catch { }
         }
         # Older game logs: cheat names can stay in logs from earlier sessions.
-        if (Test-Path -LiteralPath $logDir) {
+        foreach ($logDir in $rootLogDirs) {
             $oldLogs = @(Get-ChildItem -LiteralPath $logDir -File -Filter '*.log' -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'latest.log' -and $_.Name -ne 'debug.log' } | Sort-Object LastWriteTime -Descending | Select-Object -First 8)
             $oldFound = 0
             foreach ($ol in $oldLogs) {
@@ -2560,8 +2659,96 @@ function Invoke-MinecraftChecks {
                     }
                 }
             }
-            if ($oldFound -eq 0) { Out-Line ("  [ok] {0} older log file(s) checked, no cheat keywords" -f $oldLogs.Count) -Color 'DarkGray' }
+            if ($oldFound -eq 0) { Out-Line ("  [ok] {0} older log file(s) checked, no cheat keywords  ({1})" -f $oldLogs.Count, $logDir) -Color 'DarkGray' }
         }
+    }
+}
+
+function Invoke-AccountCheck {
+    # Finds Minecraft accounts saved by launchers on this PC (a sign of alts).
+    param($Roots)
+    Out-Section 'Minecraft accounts on this PC'
+    $files = [System.Collections.Generic.List[object]]::new()
+    $seenFiles = @{}
+    $addFile = {
+        param([string]$p, [string]$launcher)
+        if (-not $p) { return }
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return }
+        $k = $p.ToLowerInvariant()
+        if ($seenFiles.ContainsKey($k)) { return }
+        $seenFiles[$k] = $true
+        $files.Add([PSCustomObject]@{ Path = $p; Launcher = $launcher })
+    }
+    & $addFile (Join-Path $env:APPDATA '.minecraft\launcher_accounts.json') 'Official launcher'
+    & $addFile (Join-Path $env:APPDATA '.minecraft\launcher_profiles.json') 'Official launcher'
+    & $addFile (Join-Path $env:APPDATA '.minecraft\launcher_profiles_microsoft_store.json') 'Microsoft Store launcher'
+    foreach ($pair in @(
+        @{ P = 'PrismLauncher\accounts.json'; L = 'Prism Launcher' },
+        @{ P = 'MultiMC\accounts.json'; L = 'MultiMC' },
+        @{ P = 'PolyMC\accounts.json'; L = 'PolyMC' },
+        @{ P = 'ATLauncher\accounts.json'; L = 'ATLauncher' },
+        @{ P = 'gdlauncher_next\accounts.json'; L = 'GDLauncher' },
+        @{ P = '.lunarclient\accounts.json'; L = 'Lunar Client' },
+        @{ P = '.feather\accounts.json'; L = 'Feather Client' },
+        @{ P = 'ModrinthApp\accounts.json'; L = 'Modrinth App' },
+        @{ P = 'com.modrinth.theseus\accounts.json'; L = 'Modrinth App' },
+        @{ P = '.tlauncher\accounts.json'; L = 'TLauncher' },
+        @{ P = '.sklauncher\accounts.json'; L = 'SKLauncher' }
+    )) { & $addFile (Join-Path $env:APPDATA $pair.P) $pair.L }
+    foreach ($r in @($Roots)) {
+        $p = if ($r -is [string]) { $r } else { [string]$r.Path }
+        $lbl = if ($r -is [string]) { 'Minecraft folder' } else { [string]$r.Label }
+        if (-not $p) { continue }
+        & $addFile (Join-Path $p 'accounts.json') $lbl
+        & $addFile (Join-Path $p 'launcher_accounts.json') $lbl
+    }
+    $names = [System.Collections.Generic.List[string]]::new()
+    $nameSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $srcNotes = [System.Collections.Generic.List[string]]::new()
+    foreach ($f in $files) {
+        $raw = ''
+        try { $raw = Get-Content -LiteralPath $f.Path -Raw -ErrorAction Stop } catch { continue }
+        if (-not $raw) { continue }
+        $found = [System.Collections.Generic.List[string]]::new()
+        foreach ($rx in @(
+            '"minecraftProfile"\s*:\s*\{[^{}]*?"name"\s*:\s*"([^"]+)"',
+            '"profile"\s*:\s*\{[^{}]*?"name"\s*:\s*"([^"]+)"',
+            '"displayName"\s*:\s*"([^"]+)"'
+        )) {
+            foreach ($m in [regex]::Matches($raw, $rx)) {
+                $v = $m.Groups[1].Value.Trim()
+                if ($v -and $v -notmatch '^[0-9a-fA-F\-]{32,36}$') { $found.Add($v) }
+            }
+        }
+        $uniq = @($found | Select-Object -Unique)
+        if ($uniq.Count -gt 0) {
+            $srcNotes.Add(("{0} ({1}): {2}" -f (Split-Path $f.Path -Leaf), $f.Launcher, (Join-Cap $uniq 90)))
+            foreach ($v in $uniq) { if ($nameSeen.Add($v)) { $names.Add($v) } }
+        }
+    }
+    # Logs: "Setting user: Name" from the last game run.
+    foreach ($ld in @(Get-MinecraftLogDirs -Roots $Roots)) {
+        foreach ($ln in @('latest.log', 'debug.log')) {
+            $lp = Join-Path $ld $ln
+            if (-not (Test-Path -LiteralPath $lp -PathType Leaf)) { continue }
+            try {
+                $tail = @(Get-Content -LiteralPath $lp -Tail 4000 -ErrorAction Stop)
+                foreach ($line in $tail) {
+                    if ($line.Length -gt 2000) { continue }
+                    if ($line -match 'Setting user:\s*([A-Za-z0-9_]{3,16})') {
+                        $v = $matches[1]
+                        if ($nameSeen.Add($v)) { $names.Add($v); $srcNotes.Add(("game log ({0}): {1}" -f $ln, $v)) }
+                    }
+                }
+            } catch { }
+        }
+    }
+    if ($names.Count -gt 1) {
+        Out-Finding Warn 'Accounts' ("More than one Minecraft account is saved on this PC: {0}" -f (Join-Cap @($names) 160)) (("Possible alt accounts. Staff: check these names on the server for alt links.`n" + ($srcNotes -join "`n")).Trim())
+    } elseif ($names.Count -eq 1) {
+        Out-Finding Info 'Accounts' ("One Minecraft account is saved on this PC: {0}" -f $names[0]) (($srcNotes | Select-Object -First 1) -join '')
+    } else {
+        Out-Line '  [ i] No saved Minecraft account names found in launcher files or game logs' -Color 'DarkGray'
     }
 }
 
@@ -2745,7 +2932,7 @@ function Invoke-JarDeepScan {
     Write-DebugMark 'obf done'
 
     $obfTotal = [int]$res.Obf.Total
-    $obfHeavy = (@($res.ObfFlags | Where-Object { $_ -match 'Heavy obfuscation|obfuscator|Unicode|Fullwidth|Japanese|Numeric class' }).Count -gt 0) -or ($obfTotal -gt 0 -and $res.Obf.Single -ge (0.3 * $obfTotal))
+    $obfHeavy = (@($res.ObfFlags | Where-Object { $_ -match 'Heavy obfuscation|obfuscator|Unicode|Fullwidth|Japanese|Numeric class' }).Count -gt 0) -or ($obfTotal -gt 0 -and $res.Obf.Single -ge (0.3 * $obfTotal)) -or (@($res.Flags | Where-Object { $_.Text -match 'Encrypted classes|Packed classes' }).Count -gt 0)
 
     $flags = $res.Flags
     $hasRuntime = $low.Contains('java/lang/runtime') -and $low.Contains('getruntime') -and $low.Contains('exec')
@@ -2771,6 +2958,15 @@ function Invoke-JarDeepScan {
     $hasUrlCl = $low.Contains('urlclassloader')
     if ($hasDefine -and $low.Contains('java/util/base64')) { Add-JFlag $flags 'High' 'Loads hidden classes at runtime - Base64 + defineClass' }
     elseif ($hasDefine -or $hasUrlCl) { Add-JFlag $flags 'Med' 'Loads classes at runtime - defineClass / URLClassLoader' }
+    $hasCrypto = $low.Contains('javax/crypto') -or $low.Contains('aes/cipher') -or $low.Contains('secretkeyspec') -or $low.Contains('cipher.getinstance')
+    $hasPack = $low.Contains('gzipinputstream') -or $low.Contains('zipinputstream') -or $low.Contains('inflaterinputstream')
+    if ($hasCrypto -and ($hasDefine -or $hasUrlCl -or $hasPack)) {
+        Add-JFlag $flags 'High' 'Encrypted classes - decrypts class files at runtime (crypto + class loader)'
+        $res.Notes.Add('Class files are encrypted or decrypted at runtime: class names and text can be hidden from name checks')
+    }
+    if ($hasPack -and $hasDefine) {
+        Add-JFlag $flags 'High' 'Packed classes - unpacks and loads classes at runtime (zip/gzip + defineClass)'
+    }
     if ($low.Contains('java/lang/instrument') -and ($low.Contains('premain') -or $low.Contains('agentmain'))) {
         Add-JFlag $flags 'Med' 'Java instrumentation agent - premain/agentmain'
     }
@@ -3671,6 +3867,9 @@ try { $script:JavaProcs = @(Get-JavaProcesses) } catch { }
 
 Show-Banner
 
+$layout = $null
+if (-not $SystemOnly) { try { $layout = Get-MinecraftLayout -ExtraMods $ModsPath } catch { $layout = $null } }
+
 $modOut = $null
 if (-not $ModsOnly) {
     Invoke-SystemInfo
@@ -3693,7 +3892,7 @@ if (-not $ModsOnly) {
     Invoke-ShellTraceCheck
     Invoke-DialogMruCheck
     Invoke-BookmarkCheck
-    Invoke-ProcessChecks
+    Invoke-ProcessChecks -Layout $layout
     Invoke-EnvironmentCheck
     Invoke-ExecutionBackupCheck
     Invoke-UsbHistoryCheck
@@ -3702,10 +3901,9 @@ if (-not $ModsOnly) {
     Invoke-SignatureCheck
 }
 
-$layout = $null
-if (-not $SystemOnly) {
-    $layout = Get-MinecraftLayout -ExtraMods $ModsPath
-    Invoke-MinecraftChecks -Roots $layout.Roots
+if (-not $SystemOnly -and $layout) {
+    Invoke-MinecraftChecks -Roots $layout.Roots -Layout $layout
+    Invoke-AccountCheck -Roots $layout.Roots
     Invoke-LauncherArgsCheck -Roots $layout.Roots
     Invoke-CrashRecordCheck -Roots $layout.Roots
     $modOut = Invoke-ModsScan -Layout $layout
