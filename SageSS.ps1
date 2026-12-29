@@ -16,7 +16,7 @@ param(
     [string]$Token = ''
 )
 
-$script:Version = '1.14.0'
+$script:Version = '1.15.0'
 $script:SelfUrl = 'https://sage.sagess.workers.dev/SageSS.ps1'
 # Staff dashboard server for -Pin mode.
 $script:PinServer = 'https://sage.sagess.workers.dev'
@@ -245,7 +245,9 @@ $script:CheatClients = @(
     'Prestige', 'Prestige Launcher', 'PrestigeLauncher', 'Prestige-Injector',
     'prestigeclient.vip', 'prestigeclient.injector',
     'NeuroClient', 'Rise Client', 'RiseClient',
-    '198Macros', '198Macro', 'Macros198', '198m_patched'
+    '198Macros', '198Macro', 'Macros198', '198m_patched',
+    'ArgonClient', 'Argon Client', 'Argon', 'ArgonClientLauncher',
+    'dev.argon', 'argon.client', 'argonclient'
 )
 
 # Cheat module names. Short names (under 6 characters) are matched only as whole
@@ -295,7 +297,8 @@ $script:CheatClientFolders = @(
     'tenacity', 'gamesense', 'vape', 'entropy', 'raven', 'skillclient',
     'wolfram', 'xen', 'pandora', 'hellion', 'gambleclient', 'chainlibs',
     'prestige', 'prestige-client', 'prestigelauncher', 'vip.prestigeclient.injector',
-    'neuroclient', 'riseclient', 'doomsdayclient', 'virel', 'dqrkis', 'walksy'
+    'neuroclient', 'riseclient', 'doomsdayclient', 'virel', 'dqrkis', 'walksy',
+    'argon', 'argonclient', 'argon-client', 'argon launcher'
 )
 $script:BotFolders = @('baritone')
 
