@@ -16,7 +16,7 @@ param(
     [string]$Token = ''
 )
 
-$script:Version = '1.13.0'
+$script:Version = '1.14.0'
 $script:SelfUrl = 'https://sage.sagess.workers.dev/SageSS.ps1'
 # Staff dashboard server for -Pin mode.
 $script:PinServer = 'https://sage.sagess.workers.dev'
@@ -1757,6 +1757,300 @@ function Invoke-CrashRecordCheck {
     if ($found -eq 0) { Out-Line ("  [ok] {0} crash report(s) checked, no cheat names" -f $checked) -Color 'Green' }
 }
 
+# ------------------------------------------- environment / backups --------
+function Invoke-EnvironmentCheck {
+    Out-Section 'Virtual machine and remote desktop'
+    $vm = $false
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        $txt = ([string]$cs.Manufacturer + ' ' + [string]$cs.Model).Trim()
+        if ($txt -match '(?i)vmware|virtualbox|innotek|qemu|kvm|xen|parallels|bochs|virtual machine|hyper-v') {
+            $vm = $true
+            Out-Finding Bad 'Environment' ("This PC says it is a virtual machine: {0}" -f (Truncate-Text $txt 80)) 'Cheats on the real PC are not visible inside a VM. Ask the player to scan the real PC.'
+        } else {
+            Out-Line ("  Hardware: {0}" -f (Truncate-Text $txt 100)) -Color 'DarkGray'
+        }
+    } catch { }
+    $vmProcs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '(?i)^(vboxservice|vboxtray|vboxheadless|vmwaretray|vmacthlp|vmwareuser|vmwarehostd|qemu-ga|qemu-system|prl_cc|prl_tools|xenservice)$' })
+    foreach ($p in $vmProcs) {
+        $vm = $true
+        Out-Finding Bad 'Environment' ("Virtual machine tool is running: {0}.exe  (PID {1})" -f $p.ProcessName, $p.Id) 'Minecraft may be running inside a VM.'
+    }
+    $rdpProcs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '(?i)^(mstsc|rdpclip|msrdc|teamviewer|anydesk|rustdesk|parsec|sunshine|winvnc|tvnserver)$' })
+    foreach ($p in $rdpProcs) {
+        Out-Finding Warn 'Environment' ("Remote desktop program is running: {0}.exe  (PID {1})" -f $p.ProcessName, $p.Id) 'A remote desktop lets another person control the PC during the screen share.'
+    }
+    try {
+        $e = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; Id = @(21, 22, 25) } -MaxEvents 1 -ErrorAction Stop)
+        if ($e.Count -gt 0) {
+            Out-Finding Warn 'Environment' ("Last remote desktop logon: {0}" -f $e[0].TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) 'Ask if this was the player or someone else.'
+        } else { Out-Line '  [ok] No remote desktop logon recorded' -Color 'Green' }
+    } catch { Out-Line '  [ i] Remote desktop log could not be read' -Color 'DarkGray' }
+    if (-not $vm -and $vmProcs.Count -eq 0) { Out-Line '  [ok] No virtual machine signs found' -Color 'Green' }
+}
+
+function Invoke-ExecutionBackupCheck {
+    Out-Section 'Execution history backups (BAM, Amcache, ShimCache, SRUM)'
+    # BAM: last run time of programs per user.
+    $bamHits = 0; $bamN = 0
+    try {
+        $bamRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\bam\State\UserSettings'
+        if (Test-Path $bamRoot) {
+            foreach ($g in @(Get-ChildItem -Path $bamRoot -ErrorAction SilentlyContinue)) {
+                $props = Get-ItemProperty -LiteralPath $g.PSPath -ErrorAction SilentlyContinue
+                if (-not $props) { continue }
+                foreach ($p in $props.PSObject.Properties) {
+                    if ($p.Name -like 'PS*') { continue }
+                    $bamN++
+                    $nm = [string]$p.Name
+                    $when = $null
+                    try {
+                        if ($p.Value -is [byte[]] -and $p.Value.Length -ge 16) {
+                            $ft = [BitConverter]::ToInt64([byte[]]$p.Value, 8)
+                            if ($ft -gt 0) { $when = [DateTime]::FromFileTime($ft) }
+                        }
+                    } catch { }
+                    if (Test-NameHits $nm) {
+                        $bamHits++
+                        if ($bamHits -le 6) {
+                            $dt = ''
+                            if ($when) { $dt = "Last run: " + $when.ToString('yyyy-MM-dd HH:mm:ss') + "`n" }
+                            Out-Finding Bad 'BAM' ("Cheat program was run (BAM): {0}" -f (Truncate-Text $nm 90)) ($dt + $nm)
+                        }
+                    }
+                }
+            }
+        }
+    } catch { }
+    if ($bamHits -eq 0) { Out-Line ("  [ok] BAM: {0} program entry(s), none match a cheat name" -f $bamN) -Color 'Green' }
+
+    # Amcache hive: installed and seen programs, also deleted ones. Raw text search.
+    $am = Join-Path $env:SystemRoot 'AppCompat\Programs\Amcache.hve'
+    $amOk = $false
+    try { $amOk = Test-Path -LiteralPath $am -ErrorAction Stop } catch { $amOk = $false }
+    if (-not $amOk) { Out-Line '  [ i] Amcache could not be read (needs admin, or it is off)' -Color 'DarkGray' }
+    else {
+        $hits = @(Get-BinaryTextHits -Path $am -MaxBytes 4194304)
+        if ($hits.Count -gt 0) {
+            Out-Finding Bad 'Amcache' ("Cheat name in Amcache: {0}" -f $hits.Count) (Join-Cap @($hits | Sort-Object) 100)
+        } else { Out-Line '  [ok] Amcache: no cheat names' -Color 'Green' }
+    }
+
+    # ShimCache (AppCompatCache): files that existed on the system.
+    try {
+        $sm = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'AppCompatCache'
+        if ($sm -is [byte[]] -and $sm.Length -gt 0) {
+            $txt = Convert-BytesToScanText $sm 400000
+            $hits = @(Get-AllHits $txt)
+            if ($hits.Count -gt 0) {
+                Out-Finding Bad 'ShimCache' ("Cheat name in ShimCache: {0}" -f $hits.Count) (Join-Cap @($hits | Sort-Object) 100)
+            } else { Out-Line '  [ok] ShimCache: no cheat names' -Color 'Green' }
+        } else { Out-Line '  [ i] ShimCache entry not found' -Color 'DarkGray' }
+    } catch { Out-Line '  [ i] ShimCache could not be read' -Color 'DarkGray' }
+
+    # SRUM: program usage history, also shows a program that was later deleted.
+    $sru = Join-Path $env:SystemRoot 'System32\sru\SRUDB.dat'
+    $sruOk = $false
+    try { $sruOk = Test-Path -LiteralPath $sru -ErrorAction Stop } catch { $sruOk = $false }
+    if (-not $sruOk) { Out-Line '  [ i] SRUM could not be read (needs admin)' -Color 'DarkGray' }
+    else {
+        try {
+            $hits = @(Get-BinaryTextHits -Path $sru -MaxBytes 8388608)
+            if ($hits.Count -gt 0) {
+                Out-Finding Bad 'SRUM' ("Cheat name in SRUM: {0}" -f $hits.Count) (Join-Cap @($hits | Sort-Object) 100)
+            } else { Out-Line '  [ok] SRUM: no cheat names' -Color 'Green' }
+        } catch { Out-Line '  [ i] SRUM could not be read (needs admin)' -Color 'DarkGray' }
+    }
+}
+
+function Invoke-UsbHistoryCheck {
+    Out-Section 'USB storage history'
+    $n = 0; $hits = 0
+    try {
+        $usb = 'HKLM:\SYSTEM\CurrentControlSet\Enum\USBSTOR'
+        if (Test-Path $usb) {
+            foreach ($k in @(Get-ChildItem -Path $usb -ErrorAction SilentlyContinue)) {
+                $n++
+                if (Test-NameHits $k.PSChildName) {
+                    $hits++
+                    Out-Finding Warn 'USB' ("USB storage name matches a cheat keyword: {0}" -f (Truncate-Text $k.PSChildName 80)) $k.PSChildName
+                }
+            }
+        }
+    } catch { }
+    if ($hits -eq 0) { Out-Line ("  [ok] USBSTOR: {0} USB storage device(s) in history, none match a cheat name" -f $n) -Color 'Green' }
+    try {
+        $mp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2'
+        if (Test-Path $mp) {
+            $mh = 0
+            foreach ($k in @(Get-ChildItem -Path $mp -ErrorAction SilentlyContinue)) {
+                $props = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+                if (-not $props) { continue }
+                foreach ($p in $props.PSObject.Properties) {
+                    if ($p.Name -like 'PS*') { continue }
+                    $t = ([string]$k.PSChildName + ' ' + [string]$p.Value)
+                    if (Test-NameHits $t) {
+                        $mh++
+                        if ($mh -le 4) { Out-Finding Warn 'USB' 'Cheat name in drive history (MountPoints2)' (Truncate-Text $t 120) }
+                    }
+                }
+            }
+            if ($mh -eq 0) { Out-Line '  [ok] MountPoints2: no cheat names in drive labels' -Color 'Green' }
+        }
+    } catch { }
+    try {
+        $setup = Join-Path $env:SystemRoot 'INF\setupapi.dev.log'
+        if (Test-Path -LiteralPath $setup) {
+            $tail = @(Get-Content -LiteralPath $setup -Tail 4000 -ErrorAction SilentlyContinue)
+            $sh = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($l in $tail) {
+                if ($l.Length -gt 1500) { continue }
+                foreach ($x in @(Get-AllHits ([string]$l))) { [void]$sh.Add($x) }
+            }
+            if ($sh.Count -gt 0) { Out-Finding Warn 'USB' ("Cheat keyword(s) in USB setup log: {0}" -f $sh.Count) (Join-Cap @($sh | Sort-Object) 90) }
+            else { Out-Line '  [ok] USB setup log: no cheat names' -Color 'Green' }
+        }
+    } catch { }
+    try {
+        $rem = @(Get-CimInstance Win32_LogicalDisk -ErrorAction Stop | Where-Object { $_.DriveType -eq 2 })
+        if ($rem.Count -gt 0) {
+            foreach ($d in $rem) { Out-Line ("  [ i] Removable drive connected: {0} {1}" -f $d.DeviceID, (Truncate-Text ([string]$d.VolumeName) 40)) -Color 'DarkGray' }
+        }
+    } catch { }
+}
+
+function Invoke-StreamsCheck {
+    Out-Section 'Hidden data (Alternate Data Streams and images)'
+    $dirs = @()
+    $desk = [Environment]::GetFolderPath('Desktop')
+    if ($desk) { $dirs += $desk }
+    $dirs += (Join-Path $env:USERPROFILE 'Downloads')
+    $docs = [Environment]::GetFolderPath('MyDocuments')
+    if ($docs) { $dirs += $docs }
+    $pics = [Environment]::GetFolderPath('MyPictures')
+    if ($pics) { $dirs += $pics }
+    $streamHits = 0; $checked = 0; $imgHits = 0; $imgN = 0
+    $imgExt = @('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp')
+    foreach ($d in $dirs) {
+        if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
+        $files = @(Get-ChildItem -LiteralPath $d -File -Force -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 80)
+        foreach ($f in $files) {
+            $checked++
+            try {
+                $streams = @(Get-Item -LiteralPath $f.FullName -Stream * -ErrorAction Stop | Where-Object { $_.Stream -ne ':$DATA' -and $_.Stream -ne 'Zone.Identifier' -and $_.Stream -ne 'SmartScreen' })
+                foreach ($s in $streams) {
+                    $streamHits++
+                    Out-Finding Warn 'Streams' ("Hidden data stream on {0}: {1}" -f (Truncate-Text $f.Name 60), $s.Stream) ("Size: " + (Format-Size $s.Length) + "`n" + $f.FullName)
+                }
+            } catch { }
+            if ($imgExt -contains $f.Extension.ToLowerInvariant() -and $f.Length -gt 2048 -and $f.Length -lt 15MB) {
+                $imgN++
+                if ($imgN -gt 30) { continue }
+                try {
+                    $bytes = [IO.File]::ReadAllBytes($f.FullName)
+                    $s = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+                    $hasZip = ($s.IndexOf('PK' + [char]3 + [char]4, 1024) -ge 0)
+                    $hasRar = ($s.IndexOf('Rar!' + [char]26 + [char]7, 1024) -ge 0)
+                    $has7z = ($s.IndexOf('7z' + [char]188 + [char]175 + [char]39 + [char]28, 1024) -ge 0)
+                    if ($hasZip -or $hasRar -or $has7z) {
+                        $imgHits++
+                        Out-Finding Warn 'Images' ("Archive data hidden inside image: {0}" -f (Truncate-Text $f.Name 60)) $f.FullName
+                    }
+                } catch { }
+            }
+        }
+    }
+    if ($streamHits -eq 0) { Out-Line ("  [ok] {0} file(s) checked, no hidden data streams" -f $checked) -Color 'Green' }
+    if ($imgHits -eq 0) { Out-Line ("  [ok] {0} image(s) checked, no archive data hidden inside" -f [Math]::Min($imgN, 30)) -Color 'Green' }
+}
+
+function Invoke-InputSoftwareCheck {
+    Out-Section 'Mouse and keyboard macro software'
+    $apps = @(
+        @{ Name = 'Logitech G HUB'; Paths = @((Join-Path $env:LOCALAPPDATA 'LGHUB'), (Join-Path $env:APPDATA 'LGHUB')) },
+        @{ Name = 'Logitech Gaming Software'; Paths = @((Join-Path $env:LOCALAPPDATA 'Logitech')) },
+        @{ Name = 'Razer Synapse'; Paths = @((Join-Path $env:LOCALAPPDATA 'Razer'), (Join-Path $env:APPDATA 'Razer'), (Join-Path $env:PROGRAMDATA 'Razer')) },
+        @{ Name = 'Bloody'; Paths = @((Join-Path $env:PROGRAMDATA 'Bloody'), (Join-Path $env:ProgramFiles 'Bloody6'), (Join-Path ${env:ProgramFiles(x86)} 'Bloody6')) },
+        @{ Name = 'Corsair iCUE'; Paths = @((Join-Path $env:LOCALAPPDATA 'Corsair'), (Join-Path $env:APPDATA 'Corsair')) },
+        @{ Name = 'SteelSeries GG'; Paths = @((Join-Path $env:LOCALAPPDATA 'SteelSeries'), (Join-Path $env:APPDATA 'SteelSeries')) }
+    )
+    $macroHits = 0; $scriptN = 0
+    $exts = @('.lua', '.mac', '.ahk', '.kbs', '.scpt', '.xml', '.json', '.cfg', '.ini')
+    foreach ($a in $apps) {
+        $found = $false
+        foreach ($p in @($a.Paths)) {
+            if (-not $p) { continue }
+            try { $ex = Test-Path -LiteralPath $p -ErrorAction SilentlyContinue } catch { $ex = $false }
+            if (-not $ex) { continue }
+            $found = $true
+            $files = @(Get-ChildItem -LiteralPath $p -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $exts -contains $_.Extension.ToLowerInvariant() -and $_.Length -lt 1MB } | Select-Object -First 200)
+            foreach ($f in $files) {
+                $scriptN++
+                $hits = @(Get-BinaryTextHits -Path $f.FullName)
+                if ($hits.Count -gt 0) {
+                    $macroHits++
+                    if ($macroHits -le 6) {
+                        Out-Finding Warn 'Macro software' ("Cheat keyword(s) in {0} profile: {1}" -f $a.Name, (Truncate-Text $f.Name 60)) ((Join-Cap @($hits | Sort-Object) 90) + "`n" + $f.FullName)
+                    }
+                }
+            }
+        }
+        if ($found) { Out-Line ("  [ i] {0}: program data found, macro files checked" -f $a.Name) -Color 'DarkGray' }
+    }
+    if ($macroHits -eq 0) { Out-Line ("  [ok] {0} macro/profile file(s) checked, no cheat names" -f $scriptN) -Color 'Green' }
+    # AutoHotkey scripts: a common autoclicker and macro tool.
+    $ahkHits = 0
+    foreach ($d in @((Join-Path $env:USERPROFILE 'Desktop'), (Join-Path $env:USERPROFILE 'Downloads'), (Join-Path $env:USERPROFILE 'Documents'), (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'))) {
+        if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
+        $ahks = @(Get-ChildItem -LiteralPath $d -File -Force -Filter '*.ahk' -ErrorAction SilentlyContinue | Select-Object -First 20)
+        foreach ($f in $ahks) {
+            $ahkHits++
+            Out-Finding Warn 'Macro software' ("AutoHotkey script found: {0}" -f (Truncate-Text $f.FullName 90)) ("Changed: " + $f.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))
+        }
+    }
+    if ($ahkHits -eq 0) { Out-Line '  [ok] No AutoHotkey scripts in common folders' -Color 'Gray' }
+}
+
+function Invoke-SignatureCheck {
+    Out-Section 'Executables in Downloads and Desktop (signature check)'
+    $dirs = @()
+    $desk = [Environment]::GetFolderPath('Desktop')
+    if ($desk) { $dirs += $desk }
+    $dirs += (Join-Path $env:USERPROFILE 'Downloads')
+    $checked = 0; $bad = 0
+    foreach ($d in $dirs) {
+        if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
+        $cut = (Get-Date).AddDays(-60)
+        $exes = @(Get-ChildItem -LiteralPath $d -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(exe|msi|scr)$' -and $_.LastWriteTime -gt $cut } | Sort-Object LastWriteTime -Descending | Select-Object -First 15)
+        foreach ($f in $exes) {
+            $checked++
+            $sig = $null
+            try { $sig = Get-AuthenticodeSignature -LiteralPath $f.FullName -ErrorAction Stop } catch { }
+            if (-not $sig) { continue }
+            $when = $f.LastWriteTime.ToString('yyyy-MM-dd HH:mm')
+            if ($sig.Status -eq 'NotSigned') {
+                $bad++
+                Out-Finding Warn 'Downloads' ("Program is not digitally signed: {0}" -f (Truncate-Text $f.Name 60)) ("Changed: $when`n" + $f.FullName)
+            } elseif ($sig.Status -ne 'Valid') {
+                $bad++
+                Out-Finding Warn 'Downloads' ("Program signature is not valid: {0}" -f (Truncate-Text $f.Name 60)) ("Status: " + $sig.Status + "`nChanged: $when`n" + $f.FullName)
+            } else {
+                $signer = ''
+                if ($sig.SignerCertificate) { $signer = [string]$sig.SignerCertificate.Subject }
+                $ln = $f.Name.ToLowerInvariant()
+                $expect = $null
+                if ($ln -match 'discord') { $expect = 'Discord' } elseif ($ln -match 'chrome') { $expect = 'Google' } elseif ($ln -match 'edge') { $expect = 'Microsoft' } elseif ($ln -match 'firefox') { $expect = 'Mozilla' }
+                if ($expect -and $signer -notmatch [regex]::Escape($expect)) {
+                    $bad++
+                    Out-Finding Bad 'Downloads' ("Program name looks like {0} but the signer is different: {1}" -f $expect, (Truncate-Text $f.Name 60)) ("Signer: " + (Truncate-Text $signer 100) + "`n" + $f.FullName)
+                }
+            }
+        }
+    }
+    if ($checked -eq 0) { Out-Line '  [ok] No recent .exe/.msi files in Downloads or Desktop' -Color 'Green' }
+    elseif ($bad -eq 0) { Out-Line ("  [ok] {0} program(s) checked, signatures are valid" -f $checked) -Color 'Green' }
+}
+
 # --------------------------------------------------- processes and Java ----
 function Get-JavaProcesses {
     $list = [System.Collections.Generic.List[object]]::new()
@@ -3340,6 +3634,12 @@ if (-not $ModsOnly) {
     Invoke-DialogMruCheck
     Invoke-BookmarkCheck
     Invoke-ProcessChecks
+    Invoke-EnvironmentCheck
+    Invoke-ExecutionBackupCheck
+    Invoke-UsbHistoryCheck
+    Invoke-StreamsCheck
+    Invoke-InputSoftwareCheck
+    Invoke-SignatureCheck
 }
 
 $layout = $null
