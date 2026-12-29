@@ -16,7 +16,7 @@ param(
     [string]$Token = ''
 )
 
-$script:Version = '1.15.0'
+$script:Version = '1.16.0'
 $script:SelfUrl = 'https://sage.sagess.workers.dev/SageSS.ps1'
 # Staff dashboard server for -Pin mode.
 $script:PinServer = 'https://sage.sagess.workers.dev'
@@ -34,6 +34,18 @@ try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Silen
 # ---------------------------------------------------------------- output ---
 $script:Report = [System.Collections.Generic.List[string]]::new()
 $script:Findings = [System.Collections.Generic.List[object]]::new()
+$script:ActiveCheats = [System.Collections.Generic.List[object]]::new()
+$script:ActiveCheatSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
+function Add-ActiveCheat {
+    # Records a cheat that is running right now (process, DLL or class in the game).
+    param([string]$Name, [string]$Where)
+    $n = ([string]$Name).Trim()
+    if (-not $n) { return }
+    $k = ($n + '|' + [string]$Where).ToLowerInvariant()
+    if (-not $script:ActiveCheatSeen.Add($k)) { return }
+    $script:ActiveCheats.Add([PSCustomObject]@{ Name = $n; Where = [string]$Where })
+}
 $script:Stats = @{ Bad = 0; Warn = 0; Info = 0; Ok = 0 }
 
 function Protect-ReportText {
@@ -2086,6 +2098,12 @@ function Invoke-ProcessChecks {
         $pathHit = ($path -and (Test-NameHits $path))
         if ($pn -match $procRx -or (Test-NameHits $pn) -or $pathHit) {
             $hitCount++
+            $pnHits = @(Get-AllHits $pn)
+            if ($pnHits.Count -gt 0) { Add-ActiveCheat (($pnHits | Sort-Object Length -Descending)[0]) 'running program' }
+            elseif ($path -and $pathHit) {
+                $fHits = @(Get-AllHits ([IO.Path]::GetFileName($path)))
+                if ($fHits.Count -gt 0) { Add-ActiveCheat (($fHits | Sort-Object Length -Descending)[0]) 'running program' }
+            }
             if ($pathHit -and -not ($pn -match $procRx) -and -not (Test-NameHits $pn)) {
                 Out-Finding Warn 'Processes' ("Program running from a cheat-named folder: {0}.exe  (PID {1})" -f $pn, $p.Id) ('Path: ' + $path)
             } else {
@@ -2151,6 +2169,10 @@ function Invoke-ProcessChecks {
                 if ($mp -and (Test-NameHits ([IO.Path]::GetFileName($mp)) -or Test-NameHits $mp)) { $modHits += $mp }
             }
             if ($modHits.Count -gt 0) {
+                foreach ($mh in @($modHits | Select-Object -Unique)) {
+                    $mhHits = @(Get-AllHits ([IO.Path]::GetFileName($mh)))
+                    if ($mhHits.Count -gt 0) { Add-ActiveCheat (($mhHits | Sort-Object Length -Descending)[0]) 'loaded in game' }
+                }
                 Out-Finding Bad 'Java' ("Cheat DLL loaded into the game process: {0}" -f $modHits.Count) (Join-Cap @($modHits | Select-Object -Unique | Select-Object -First 6) 140)
             } else {
                 Out-Line ("    [ok] Loaded DLL modules: {0}, none with cheat names" -f $mods.Count) -Color 'DarkGray'
@@ -2163,6 +2185,10 @@ function Invoke-ProcessChecks {
             $lr = Get-LoadedCheatClasses -ProcId $j.Pid -Jcmd $jcmd
             if ($lr.Ok) {
                 if (@($lr.Classes).Count -gt 0) {
+                    foreach ($cn in @($lr.Classes)) {
+                        $cnHits = @(Get-AllHits $cn)
+                        if ($cnHits.Count -gt 0) { Add-ActiveCheat (($cnHits | Sort-Object Length -Descending)[0]) 'loaded in game' }
+                    }
                     Out-Finding Bad 'Java' ("Cheat class names loaded inside the running game: {0}" -f @($lr.Classes).Count) (Join-Cap @($lr.Classes | Select-Object -First 12) 150)
                 } else {
                     Out-Line '    [ok] No cheat class names in the loaded classes of the game' -Color 'DarkGray'
@@ -3502,6 +3528,30 @@ function Show-Summary {
     $warn = @($script:Findings | Where-Object { $_.Severity -eq 'Warn' })
     Out-Line ("  High findings: {0}   Warnings: {1}" -f $bad.Count, $warn.Count) -Color 'White'
 
+    # Cheats running at this moment: cheat processes, cheat DLLs / classes inside the
+    # open game, and flagged mods loaded in the game that is open right now.
+    $launched = [System.Collections.Generic.List[object]]::new()
+    $seenL = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($a in $script:ActiveCheats) {
+        if ($seenL.Add($a.Name + '|' + $a.Where)) { $launched.Add($a) }
+    }
+    if ($ModOut -and @($script:JavaProcs).Count -gt 0) {
+        foreach ($r in @($loadedMods)) {
+            foreach ($h in @(Get-AllHits $r.FileName)) {
+                if ($seenL.Add($h + '|loaded in game')) { $launched.Add([PSCustomObject]@{ Name = $h; Where = 'loaded in game' }) }
+            }
+        }
+    }
+    $launchHot = ($launched.Count -gt 0)
+    if ($launchHot) {
+        $parts = @($launched | Select-Object -First 10 | ForEach-Object { '{0} ({1})' -f $_.Name, $_.Where })
+        $lTxt = ($parts -join ', ')
+        if ($launched.Count -gt 10) { $lTxt += (', +{0} more' -f ($launched.Count - 10)) }
+        $launchLine = "  >>> CHEATS CURRENTLY LAUNCHED: {0} - {1} <<<" -f $launched.Count, $lTxt
+    } else {
+        $launchLine = '  CHEATS CURRENTLY LAUNCHED: 0'
+    }
+
     Out-Section 'Findings to review'
     if ($bad.Count -eq 0 -and $warn.Count -eq 0) {
         Out-Line '  No high or medium findings. Unknown mods still need a quick look.' -Color 'Green'
@@ -3529,18 +3579,21 @@ function Show-Summary {
         Out-Bold ("  >>> VERDICT: EVIDENCE FOUND - {0} high finding(s), {1} warning(s) <<<" -f $bad.Count, $warn.Count)
         Out-Line '  Review every item marked HIGH or WARN before you decide anything.' -Color 'White'
         if ($ModOut) { Out-Line ("  Mods folder: {0} cheat mod(s)   |   Loaded in last game run: {1}" -f $cheatMods.Count, $loadTxt) -Color 'White' }
+        if ($launchHot) { Out-Bold $launchLine } else { Out-Line $launchLine -Color 'Green' }
         Out-Line $line -Color 'Red'
     } elseif ($warn.Count -gt 0) {
         Out-Line $line -Color 'Yellow'
         Out-Line ("  VERDICT: NEEDS MANUAL REVIEW - {0} warning(s), no high findings" -f $warn.Count) -Color 'Yellow'
         Out-Line '  Look at the warnings one by one. A warning alone is not proof.' -Color 'White'
         if ($ModOut) { Out-Line ("  Mods folder: {0} cheat mod(s)   |   Loaded in last game run: {1}" -f $cheatMods.Count, $loadTxt) -Color 'White' }
+        if ($launchHot) { Out-Bold $launchLine } else { Out-Line $launchLine -Color 'Green' }
         Out-Line $line -Color 'Yellow'
     } else {
         Out-Line $line -Color 'Green'
         Out-Line '  VERDICT: NO CHEAT EVIDENCE FOUND' -Color 'Green'
         Out-Line '  No high or medium findings.' -Color 'White'
         if ($ModOut) { Out-Line ("  Mods folder: {0} cheat mod(s)   |   Loaded in last game run: {1}" -f $cheatMods.Count, $loadTxt) -Color 'White' }
+        if ($launchHot) { Out-Bold $launchLine } else { Out-Line $launchLine -Color 'Green' }
         Out-Line $line -Color 'Green'
     }
 }
