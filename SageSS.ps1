@@ -16,7 +16,7 @@ param(
     [string]$Token = ''
 )
 
-$script:Version = '1.18.0'
+$script:Version = '1.22.0'
 $script:SelfUrl = 'https://sage.sagess.workers.dev/SageSS.ps1'
 # Staff dashboard server for -Pin mode.
 $script:PinServer = 'https://sage.sagess.workers.dev'
@@ -303,6 +303,34 @@ $script:CheatModules = @(
     'AutoReconnect', 'AutoDodge'
 )
 
+# Flagged cheat-module words looked for inside jar files: class names, file names and
+# text strings. A cheat module does not need a known module name: a class like
+# AnchorManager, a string "Crystal Aura" or a config key anchor_macro is enough.
+# Vanilla names that use the same words (respawn_anchor, end_crystal, amethyst) are ignored.
+$script:FlagWords = @(
+    'anchor', 'anchors', 'crystal', 'crystals', 'macro', 'macros', 'aura', 'aimbot',
+    'aim assist', 'aimassist', 'triggerbot', 'trigger bot', 'autoclicker', 'auto clicker',
+    'killaura', 'kill aura', 'airplace', 'air place', 'automace', 'auto mace',
+    'shieldbreaker', 'shield breaker',
+    'autototem', 'inventorytotem', 'autotrap', 'selftrap', 'holefiller', 'scaffold',
+    'nuker', 'xray', 'x-ray', 'tracers', 'burrow', 'aimlock', 'silentaim',
+    'fastplace', 'fastbreak', 'fastmine', 'cheststealer', 'invmanager',
+    'chestesp', 'playerexplorer', 'esp'
+)
+$script:FlagWordSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($fw in $script:FlagWords) { [void]$script:FlagWordSet.Add($fw) }
+
+# Allowed mods: staff allow these. A mod is allowed when its file name, mod id or
+# Modrinth project title contains one of these words (lower case). Allowed mods are
+# listed apart and never counted as cheat mods, even when they contain cheat words
+# (e.g. sage-macros with AnchorMacro / AutoCrystal, or a crystal / anchor optimizer).
+$script:AllowedModWords = @('sage-macros', 'sage macros', 'sagemacros', 'totemcounter', 'totem counter', 'crystaloptimizer', 'crystal optimizer', 'optimizer', 'optimiser')
+# Cheat keywords that belong to allowed mods. They are dropped from every hit list
+# (jar scan, logs, crash reports, history), so crystal optimizers never flag.
+$script:AllowedHits = @('CrystalOptimizer', 'WalksyCrystalOptimizer')
+$script:AllowedHitSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($ah in $script:AllowedHits) { [void]$script:AllowedHitSet.Add($ah) }
+
 # Exact folder names inside a .minecraft folder (lower case).
 $script:CheatClientFolders = @(
     'wurst', 'meteor-client', 'meteor', 'impact', 'aristois', 'bleachhack',
@@ -526,7 +554,10 @@ function Get-AllHits {
     $ids = $script:Matcher.Scan($Text, $sq)
     if ($null -eq $ids -or $ids.Length -eq 0) { return @() }
     $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($id in $ids) { [void]$set.Add($script:KeyCanon[$id]) }
+    foreach ($id in $ids) {
+        $canon = [string]$script:KeyCanon[$id]
+        if (-not $script:AllowedHitSet.Contains($canon)) { [void]$set.Add($canon) }
+    }
     return @($set)
 }
 
@@ -534,6 +565,17 @@ function Test-NameHits {
     param([string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return $false }
     return (@(Get-AllHits $Text).Count -gt 0)
+}
+
+# True when a text (file name, mod id, project title, log line) mentions an allowed mod.
+function Test-AllowedMod {
+    param([string[]]$Texts)
+    foreach ($t in @($Texts)) {
+        if (-not $t) { continue }
+        $lc = ([string]$t).ToLowerInvariant()
+        foreach ($w in $script:AllowedModWords) { if ($lc.Contains($w)) { return $true } }
+    }
+    return $false
 }
 
 # Like Get-AllHits, but no separator removal: a key must appear exactly as written.
@@ -545,6 +587,7 @@ function Get-StrictHits {
     $lc = $Text.ToLowerInvariant()
     foreach ($k in $script:AllKeys) {
         if ($k.Length -lt 4) { continue }
+        if ($script:AllowedHitSet.Contains($k)) { continue }
         if ($lc.Contains($k.ToLowerInvariant())) { $res.Add($k) }
     }
     return @($res)
@@ -559,6 +602,55 @@ function ConvertTo-ScanText {
         $Text = [regex]::Replace($Text, '[\u200B-\u200D\u2060\uFEFF\u00AD]', '')
     }
     return $Text
+}
+
+# Finds flagged cheat-module words in class names and in the text of a jar.
+# Class names are split into words (AnchorMacro -> anchor, macro). Names inside
+# bundled libraries (shadowed jars, Kotlin / YAML / Velocity runtimes) and non-class
+# files (textures, shaders) are skipped. In text, a word must stand alone; vanilla
+# identifiers with the same word (respawn_anchor, end_crystal) are removed first.
+function Get-FlagWordHits {
+    param([string[]]$Names, [string]$Text)
+    $words = [System.Collections.Generic.List[string]]::new()
+    $nameWords = [System.Collections.Generic.List[string]]::new()
+    $samples = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $seenName = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in @($Names)) {
+        if (-not $n -or $n -notmatch '(?i)\.class$') { continue }
+        $pn = ([string]$n).Replace('\', '/').TrimStart('/').ToLowerInvariant()
+        if ($pn -match '(^|/)shadowed/|^(kotlin|scala|org/jetbrains|org/yaml|com/velocitypowered|org/apache|com/google|io/netty|org/lwjgl|org/slf4j)/') { continue }
+        $base = [IO.Path]::GetFileNameWithoutExtension([string]$n)
+        $base = [regex]::Replace($base, '(?i)(respawnanchor|endcrystal|amethyst)\w*', ' ')
+        foreach ($m in [regex]::Matches($base, '[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z][a-z0-9]*')) {
+            $w = $m.Value.ToLowerInvariant()
+            if (-not $script:FlagWordSet.Contains($w)) { continue }
+            if ($seenName.Add($w)) { $nameWords.Add($w) }
+            if ($seen.Add($w)) {
+                $words.Add($w)
+                if ($samples.Count -lt 8) { $samples.Add(("{0}: class {1}" -f $w, $n)) }
+            }
+        }
+    }
+    if ($Text) {
+        $tl = $Text.ToLowerInvariant()
+        $tl = [regex]::Replace($tl, '(?i)(respawn[\s_\-]?anchor\w*|end[\s_\-]?crystal\w*|amethyst\w*)', ' ')
+        $tl = [regex]::Replace($tl, '[\s_\-./]+', ' ')
+        $alts = @($script:FlagWords | Sort-Object { $_.Length } -Descending | ForEach-Object { [regex]::Escape($_) })
+        $rx = [regex]::new('(?<![a-z0-9])(' + ($alts -join '|') + ')(?![a-z0-9])')
+        foreach ($m in $rx.Matches($tl)) {
+            $w = $m.Groups[1].Value
+            $isNew = $seen.Add($w)
+            if ($isNew) { $words.Add($w) }
+            if ($isNew -and $samples.Count -lt 8) {
+                $start = [Math]::Max(0, $m.Index - 18)
+                $len = [Math]::Min(46, $tl.Length - $start)
+                $snip = [regex]::Replace($tl.Substring($start, $len), '[^\x20-\x7E]+', ' ').Trim()
+                if ($snip) { $samples.Add(("{0}: text near '{1}'" -f $w, $snip)) } else { $samples.Add(("{0}: text" -f $w)) }
+            }
+        }
+    }
+    return [PSCustomObject]@{ Words = @($words); NameWords = @($nameWords); Samples = @($samples) }
 }
 
 function Get-DownloadSource {
@@ -1765,6 +1857,7 @@ function Invoke-CrashRecordCheck {
             foreach ($l in $ct) {
                 $t = [string]$l
                 if ($t.Length -gt 2000) { $t = $t.Substring(0, 2000) }
+                if (Test-AllowedMod -Texts @($t)) { continue }
                 foreach ($x in @(Get-AllHits $t)) { [void]$h.Add($x) }
             }
             if ($h.Count -gt 0) {
@@ -2543,8 +2636,11 @@ function Invoke-MinecraftChecks {
             } elseif ($rf.Extension -match '(?i)^\.jar$') {
                 $rj = Invoke-JarDeepScan -Path $rf.FullName -SkipObf
                 $rHigh = @($rj.Flags | Where-Object { $_.Level -eq 'High' }).Count
-                if (@($rj.Clients).Count -gt 0 -or $rHigh -gt 0) {
-                    Out-Finding Bad 'Minecraft' ("Suspicious loose jar in the Minecraft folder: {0}" -f $rf.Name) ("Cheat client: " + (Join-Cap @($rj.Clients) 60) + "   High signs: " + $rHigh + "`n" + $rf.FullName)
+                $rWords = @($rj.Keywords).Count + @($rj.FlagWords).Count
+                if (@($rj.Clients).Count -gt 0 -or $rHigh -gt 0 -or $rWords -ge 3) {
+                    $rDetail = "Cheat client: " + (Join-Cap @($rj.Clients) 60) + "   High signs: " + $rHigh
+                    if (@($rj.FlagWords).Count -gt 0) { $rDetail += "   Flag words: " + (Join-Cap @($rj.FlagWords) 70) }
+                    Out-Finding Bad 'Minecraft' ("Suspicious loose jar in the Minecraft folder: {0}" -f $rf.Name) ($rDetail + "`n" + $rf.FullName)
                 }
             }
         }
@@ -2820,7 +2916,7 @@ function Invoke-JarDeepScan {
     $res = [PSCustomObject]@{
         Path = $Path; Ok = $false; Error = $null
         ModId = ''; ModName = ''; ModVersion = ''; HasNative = $false
-        Keywords = @(); Clients = @()
+        Keywords = @(); Clients = @(); FlagWords = @(); FlagSamples = @(); NameWords = @()
         Flags = [System.Collections.Generic.List[object]]::new()
         ObfFlags = [System.Collections.Generic.List[string]]::new()
         Notes = [System.Collections.Generic.List[string]]::new()
@@ -2835,6 +2931,7 @@ function Invoke-JarDeepScan {
     $maxSample = 8 * 1024 * 1024
     $maxEntry = 2 * 1024 * 1024
     $classNames = [System.Collections.Generic.List[string]]::new()
+    $entryNames = [System.Collections.Generic.List[string]]::new()
     $nested = [System.Collections.Generic.List[string]]::new()
     $archives = [System.Collections.Generic.List[object]]::new()
     $archives.Add(@{ Zip = $zip; Outer = $true })
@@ -2865,6 +2962,7 @@ function Invoke-JarDeepScan {
                 $entryCount++
                 if ($entryCount -gt 60000) { break }
                 $name = $entry.FullName
+                $entryNames.Add($name)
                 if ($arch.Outer -and $name -match '^META-INF/(jars|jarjar)/[^/]+\.jar$') {
                     $nested.Add([IO.Path]::GetFileName($name))
                     if ($archives.Count -lt 25 -and $entry.Length -gt 0 -and $entry.Length -lt 30MB) {
@@ -2917,7 +3015,11 @@ function Invoke-JarDeepScan {
     $hits = @(Get-AllHits $norm)
     $res.Keywords = @($hits | Where-Object { -not $script:ClientSet.Contains($_) } | Sort-Object)
     $res.Clients = @($hits | Where-Object { $script:ClientSet.Contains($_) } | Sort-Object)
-    Write-DebugMark ("hits: {0} keywords, {1} clients" -f @($res.Keywords).Count, @($res.Clients).Count)
+    $fw = Get-FlagWordHits -Names (@($classNames) + @($entryNames) + @($nested)) -Text $norm
+    $res.FlagWords = @($fw.Words | Sort-Object)
+    $res.NameWords = @($fw.NameWords)
+    $res.FlagSamples = @($fw.Samples)
+    Write-DebugMark ("hits: {0} keywords, {1} clients, {2} flag words" -f @($res.Keywords).Count, @($res.Clients).Count, @($res.FlagWords).Count)
 
     if (-not $SkipObf -and $classNames.Count -gt 0) {
         $stats = Get-ObfStats -ClassNames $classNames.ToArray()
@@ -3000,14 +3102,14 @@ function Invoke-JarDeepScan {
 
 function Resolve-JarVerdict {
     param($Scan, [bool]$IsVersion)
-    $kw = @($Scan.Keywords); $cl = @($Scan.Clients)
+    $kw = @($Scan.Keywords); $cl = @($Scan.Clients); $fw = @($Scan.FlagWords)
     $hi = @($Scan.Flags | Where-Object { $_.Level -eq 'High' })
     $md = @($Scan.Flags | Where-Object { $_.Level -eq 'Med' })
     $obf = @($Scan.ObfFlags)
     $cat = 'Unknown'; $lvl = ''
     if ($cl.Count -gt 0) { $cat = 'Suspicious'; $lvl = 'High' }
     elseif ($hi.Count -gt 0) { $cat = 'Injection'; $lvl = 'High' }
-    elseif ($kw.Count -gt 0) { $cat = 'Suspicious'; if ($kw.Count -ge 3) { $lvl = 'High' } else { $lvl = 'Med' } }
+    elseif ($kw.Count -gt 0 -or $fw.Count -gt 0) { $cat = 'Suspicious'; if (($kw.Count + $fw.Count) -ge 3) { $lvl = 'High' } else { $lvl = 'Med' } }
     elseif ($md.Count -gt 0) { $cat = 'Injection'; $lvl = 'Med' }
     elseif ($obf.Count -gt 0 -and -not $IsVersion) {
         $cat = 'Obfuscated'
@@ -3095,7 +3197,7 @@ function New-JarResult {
         FileName = [IO.Path]::GetFileName($Path); FilePath = $Path; Folder = $Folder; Kind = $Kind
         Size = $Size; Sha1 = $Sha1; Source = $null; ModTitle = ''
         Category = 'Unknown'; Level = ''
-        Clients = @(); Keywords = @(); Flags = @(); ObfFlags = @(); Notes = @()
+        Clients = @(); Keywords = @(); FlagWords = @(); FlagSamples = @(); Flags = @(); ObfFlags = @(); Notes = @()
         Loaded = $null; LoadedDetail = ''
     }
 }
@@ -3346,33 +3448,57 @@ function Invoke-ModsScan {
             else { $verified = $true }
         }
 
-        if ($verified -and -not $baseCat) {
-            $R.Category = 'Verified'
-        } else {
-            $scanIdx++
-            Write-ProgressLine ("Scanning {0}/{1}: {2}" -f $scanIdx, $scanTotal, $R.FileName)
-            $scan = Invoke-JarDeepScan -Path $j.Path
-            if ($scan.Error -and -not $scan.Ok) {
+        # Every jar is opened and looked into, also the hash-verified ones. A real
+        # mod published on Modrinth can still add cheat modules, and a cheat jar
+        # does not need a known name: its class names and text are checked for
+        # flagged words (anchor, crystal, macro, ...) and known module names.
+        $scanIdx++
+        Write-ProgressLine ("Scanning {0}/{1}: {2}" -f $scanIdx, $scanTotal, $R.FileName)
+        $scan = Invoke-JarDeepScan -Path $j.Path
+        $scanModId = if ($scan.Ok) { [string]$scan.ModId } else { '' }
+        if ($scan.Error -and -not $scan.Ok) {
+            if ($verified -and -not $baseCat) {
+                $R.Category = 'Verified'
+                $R.Notes = @('Hash verified, but the jar could not be opened: ' + (Truncate-Text $scan.Error 120))
+            } else {
                 $R.Category = 'Failed'; $R.Level = 'Med'
                 $R.Notes = @('Could not open jar: ' + (Truncate-Text $scan.Error 120))
-            } else {
-                $R.Keywords = @($scan.Keywords)
-                $R.Clients = @(@($baseClients) + @($scan.Clients) | Select-Object -Unique)
-                $R.Flags = @($scan.Flags); $R.ObfFlags = @($scan.ObfFlags); $R.Notes = @($scan.Notes)
-                if (@($R.Clients).Count -gt 0) { $R.Category = 'Suspicious'; $R.Level = 'High' }
-                else {
-                    $v = Resolve-JarVerdict -Scan $scan -IsVersion $false
-                    $R.Category = $v.Category; $R.Level = $v.Level
-                }
-                if ($forged) {
-                    $msg = "Forged file - SHA-1 matches '$($R.ModTitle)' on Modrinth, but SHA-512 does not"
-                    $R.Flags = @([PSCustomObject]@{ Level = 'High'; Text = $msg }) + @($R.Flags)
-                    $R.Category = 'Suspicious'; $R.Level = 'High'
-                }
-                if ($baseCat -and $R.Category -ne 'Suspicious') {
-                    $R.Category = $baseCat; $R.Level = $baseLvl
-                }
             }
+        } else {
+            # A hash-verified mod is the real file from Modrinth / Megabase. For it,
+            # a flagged word counts only when it is in a class name of the mod itself
+            # (not in text, bundled libraries or textures). Unknown jars use all words.
+            if ($verified) {
+                $nameWords = @($scan.NameWords)
+                $scan.FlagWords = @($scan.FlagWords | Where-Object { $nameWords -contains $_ })
+                $scan.FlagSamples = @($scan.FlagSamples | Where-Object { $s = [string]$_; $w = $s.Substring(0, [Math]::Max(1, $s.IndexOf(':'))).Trim(); ($nameWords -contains $w) -and ($s -match '^[^:]+: class ') })
+            }
+            $R.Keywords = @($scan.Keywords)
+            $R.Clients = @(@($baseClients) + @($scan.Clients) | Select-Object -Unique)
+            $R.FlagWords = @($scan.FlagWords); $R.FlagSamples = @($scan.FlagSamples)
+            $R.Flags = @($scan.Flags); $R.ObfFlags = @($scan.ObfFlags); $R.Notes = @($scan.Notes)
+            if (@($R.Clients).Count -gt 0) { $R.Category = 'Suspicious'; $R.Level = 'High' }
+            else {
+                $v = Resolve-JarVerdict -Scan $scan -IsVersion $false
+                $R.Category = $v.Category; $R.Level = $v.Level
+            }
+            if ($forged) {
+                $msg = "Forged file - SHA-1 matches '$($R.ModTitle)' on Modrinth, but SHA-512 does not"
+                $R.Flags = @([PSCustomObject]@{ Level = 'High'; Text = $msg }) + @($R.Flags)
+                $R.Category = 'Suspicious'; $R.Level = 'High'
+            }
+            if ($baseCat -and $R.Category -ne 'Suspicious') {
+                $R.Category = $baseCat; $R.Level = $baseLvl
+            }
+            if ($verified -and -not $baseCat -and $R.Category -ne 'Suspicious') {
+                $R.Category = 'Verified'; $R.Level = ''
+            }
+        }
+        if (Test-AllowedMod -Texts @($R.FileName, $R.ModTitle, $scanModId)) {
+            $R.Category = 'Allowed'; $R.Level = ''
+            $R.Clients = @(); $R.Keywords = @(); $R.FlagWords = @(); $R.FlagSamples = @()
+            $R.Flags = @(); $R.ObfFlags = @(); $R.Notes = @()
+            $R.Loaded = $null; $R.LoadedDetail = ''
         }
         $results.Add($R)
     }
@@ -3405,6 +3531,7 @@ function Invoke-ModsScan {
             $verResults.Add($R)
         } else {
             $R.Keywords = @($scan.Keywords); $R.Clients = @($scan.Clients); $R.Flags = @($scan.Flags); $R.Notes = @($scan.Notes)
+            $R.FlagWords = @($scan.FlagWords); $R.FlagSamples = @($scan.FlagSamples)
             $v = Resolve-JarVerdict -Scan $scan -IsVersion $true
             $R.Category = $v.Category; $R.Level = $v.Level
             if ($R.Category -eq 'Version') { $R.Category = 'VersionCustom'; $R.Level = 'Low' }
@@ -3453,6 +3580,10 @@ function Write-ResultCard {
     if (@($R.Keywords).Count -gt 0) {
         Out-Line ("  Keywords ({0}): {1}" -f @($R.Keywords).Count, (Join-Cap @($R.Keywords) 88)) -Color 'Yellow'
     }
+    if (@($R.FlagWords).Count -gt 0) {
+        Out-Line ("  Flag words ({0}): {1}" -f @($R.FlagWords).Count, (Join-Cap @($R.FlagWords) 88)) -Color 'Yellow'
+        foreach ($s in @($R.FlagSamples | Select-Object -First 4)) { Out-Line ("    - {0}" -f (Truncate-Text $s 100)) -Color 'DarkYellow' }
+    }
     if (@($R.Flags).Count -gt 0) {
         foreach ($f in @($R.Flags)) {
             $fc = if ($f.Level -eq 'High') { 'Red' } else { 'Yellow' }
@@ -3473,6 +3604,7 @@ function Show-ModsReport {
     param($Out)
     $all = @($Out.Mods) + @($Out.VersionFlagged)
     $verified = @($all | Where-Object { $_.Category -eq 'Verified' })
+    $allowed = @($all | Where-Object { $_.Category -eq 'Allowed' })
     $unknown = @($all | Where-Object { $_.Category -eq 'Unknown' })
     $failed = @($all | Where-Object { $_.Category -eq 'Failed' })
     $susp = @($all | Where-Object { $_.Category -eq 'Suspicious' } | Sort-Object @{ Expression = { if ($_.Level -eq 'High') { 0 } else { 1 } } }, FileName)
@@ -3520,6 +3652,17 @@ function Show-ModsReport {
         Add-Finding Ok 'Mods' ("{0} mod(s) verified by file hash" -f $verified.Count)
     }
 
+    if ($allowed.Count -gt 0) {
+        Out-Line ''
+        Out-Line ("  ALLOWED MODS ({0}) - allowed by staff (sage macros / optimizers)" -f $allowed.Count) -Color 'Green'
+        Out-Line ('  ' + ('-' * 70)) -Color 'DarkGreen'
+        foreach ($r in ($allowed | Sort-Object FileName)) {
+            $title = if ($r.ModTitle) { $r.ModTitle } else { $r.FileName }
+            Out-Line ("  [ok] {0,-36} {1}" -f (Truncate-Text $title 36), (Truncate-Text $r.FileName 34)) -Color 'Gray'
+        }
+        Add-Finding Ok 'Mods' ("{0} allowed mod(s) - sage macros / optimizers" -f $allowed.Count)
+    }
+
     foreach ($r in $susp) {
         Write-ResultCard -R $r
         $area = if ($r.Kind -eq 'version') { 'Versions' } else { 'Mods' }
@@ -3527,6 +3670,7 @@ function Show-ModsReport {
         $why = @()
         if (@($r.Clients).Count -gt 0) { $why += ('cheat client: ' + (@($r.Clients) -join ', ')) }
         if (@($r.Keywords).Count -gt 0) { $why += ('keywords (' + @($r.Keywords).Count + '): ' + (Join-Cap @($r.Keywords) 60)) }
+        if (@($r.FlagWords).Count -gt 0) { $why += ('flag words (' + @($r.FlagWords).Count + '): ' + (Join-Cap @($r.FlagWords) 60)) }
         $detail = ($why -join ' | ')
         if (@($r.Notes).Count -gt 0) { $detail = ($detail + "`n" + (@($r.Notes) -join ' | ')).Trim() }
         Add-Finding $sev $area ("{0} - suspicious [{1}]" -f $r.FileName, $r.Level.ToUpper()) $detail.Trim()
@@ -3707,6 +3851,7 @@ function Show-Summary {
         $mods = @($ModOut.Mods)
         Out-Line ("  Mods scanned      : {0}" -f $mods.Count) -Color 'White'
         Out-Line ("    Verified        : {0}" -f @($mods | Where-Object { $_.Category -eq 'Verified' }).Count) -Color 'Green'
+        Out-Line ("    Allowed         : {0}  (sage macros / optimizers)" -f @($mods | Where-Object { $_.Category -eq 'Allowed' }).Count) -Color 'Green'
         Out-Line ("    Unknown         : {0}" -f @($mods | Where-Object { $_.Category -eq 'Unknown' }).Count) -Color 'Yellow'
         Out-Line ("    Suspicious      : {0}" -f @($mods | Where-Object { $_.Category -eq 'Suspicious' }).Count) -Color 'Red'
         Out-Line ("    Injection signs : {0}" -f @($mods | Where-Object { $_.Category -eq 'Injection' }).Count) -Color 'Magenta'

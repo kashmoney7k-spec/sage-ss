@@ -3,6 +3,9 @@
 // player the scan command. The scanner uploads the report with that PIN.
 //
 // Bindings: DB (D1 database), secret STAFF_KEY.
+// Extra staff keys are made from the dashboard (table staff_keys). Each extra key
+// sees only the scans made with that key. The main STAFF_KEY and VIEW_KEY see all
+// scans without an owner (the old ones) and the free scans.
 
 const SITE_URL = 'https://sage.sagess.workers.dev';
 const SCAN_URL = SITE_URL + '/SageSS.ps1';
@@ -97,6 +100,12 @@ function makeToken() {
   return bytesToHex(bytes);
 }
 
+function randomHex(n) {
+  const bytes = new Uint8Array(n);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
 function makeSalt() {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
@@ -163,20 +172,51 @@ function ensureSchema(env) {
       'username TEXT, ' +
       'scanner_version TEXT, ' +
       'ip TEXT, ' +
-      'report TEXT)'
+      'report TEXT, ' +
+      'owner TEXT)'
     ).run());
   }
   return schemaReady.get(db);
 }
 
-function isFull(request, env) {
-  if (!env.STAFF_KEY || env.STAFF_KEY.length < 8) return false;
-  return safeEqual(request.headers.get('x-staff-key') || '', env.STAFF_KEY);
+// One-time schema fix for tables made before extra staff keys: an owner column
+// on scans and a table for the extra staff keys (hashes only).
+const staffReady = new WeakMap();
+function ensureStaffSchema(env) {
+  const db = env.DB;
+  if (!staffReady.has(db)) {
+    staffReady.set(db, (async function () {
+      try { await db.prepare('ALTER TABLE scans ADD COLUMN owner TEXT').run(); } catch (e) { }
+      await db.prepare(
+        'CREATE TABLE IF NOT EXISTS staff_keys (' +
+        'id TEXT PRIMARY KEY, ' +
+        'key_hash TEXT NOT NULL, ' +
+        'note TEXT NOT NULL DEFAULT \'\', ' +
+        'created_at TEXT NOT NULL)'
+      ).run();
+    })());
+  }
+  return staffReady.get(db);
 }
 
-function isView(request, env) {
-  if (!env.VIEW_KEY || env.VIEW_KEY.length < 8) return false;
-  return safeEqual(request.headers.get('x-staff-key') || '', env.VIEW_KEY);
+async function sha256Hex(text) {
+  const bits = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return bytesToHex(new Uint8Array(bits));
+}
+
+// Works out who is asking from the x-staff-key header.
+// role: 'full' (make and delete scans) or 'view' (read only).
+// owner: 'main' for STAFF_KEY and VIEW_KEY, or the id of an extra staff key.
+// main: true only for STAFF_KEY and VIEW_KEY.
+async function getStaff(request, env) {
+  const k = request.headers.get('x-staff-key') || '';
+  if (env.STAFF_KEY && env.STAFF_KEY.length >= 8 && safeEqual(k, env.STAFF_KEY)) return { role: 'full', owner: 'main', main: true };
+  if (env.VIEW_KEY && env.VIEW_KEY.length >= 8 && safeEqual(k, env.VIEW_KEY)) return { role: 'view', owner: 'main', main: true };
+  if (k.length >= 16) {
+    const id = await env.DB.prepare('SELECT id FROM staff_keys WHERE key_hash = ?').bind(await sha256Hex(k)).first();
+    if (id) return { role: 'full', owner: String(id.id), main: false };
+  }
+  return null;
 }
 
 async function handle(request, env) {
@@ -207,6 +247,7 @@ async function handle(request, env) {
 
   await ensureSchema(env);
   await ensureFreeSchema(env);
+  await ensureStaffSchema(env);
 
   if (path === '/api/pin' && request.method === 'GET') {
     // Public: the scanner checks that the PIN is real before it starts.
@@ -314,26 +355,34 @@ async function handle(request, env) {
     return json({ ok: true });
   }
 
-  // Everything below needs the staff key (full) or the viewer key (read only).
-  const full = isFull(request, env);
-  const view = isView(request, env);
-  if (!full && !view) return json({ error: 'Wrong staff key' }, 401);
+  // Everything below needs a staff key (full), the viewer key (read only) or an
+  // extra staff key (full, own results only).
+  const auth = await getStaff(request, env);
+  if (!auth) return json({ error: 'Wrong staff key' }, 401);
+  const full = auth.role === 'full';
+  const main = auth.main;
+  const owner = auth.owner;
 
-  if (path === '/api/me' && request.method === 'GET') return json({ role: full ? 'full' : 'view' });
+  if (path === '/api/me' && request.method === 'GET') return json({ role: auth.role, main: main });
 
   if (path === '/api/pins' && request.method === 'GET') {
-    const all = await env.DB.prepare('SELECT pin, note, created_at, uploaded_at, verdict, highs, warns, scanner_version FROM scans ORDER BY created_at DESC LIMIT 300').all();
+    const all = await env.DB.prepare("SELECT pin, note, created_at, uploaded_at, verdict, highs, warns, scanner_version FROM scans WHERE COALESCE(owner, 'main') = ? ORDER BY created_at DESC LIMIT 300").bind(owner).all();
     return json({ scans: all.results || [] });
   }
 
   if (path === '/api/report' && request.method === 'GET') {
     const pin = cleanPin(url.searchParams.get('pin'));
     const row = await env.DB.prepare('SELECT * FROM scans WHERE pin = ?').bind(pin).first();
-    if (!row) return json({ error: 'Scan not found' }, 404);
+    if (!row || (row.owner || 'main') !== owner) return json({ error: 'Scan not found' }, 404);
     // Never send personal info to the dashboard.
-    row.ip = ''; row.pc = ''; row.username = '';
+    row.ip = ''; row.pc = ''; row.username = ''; delete row.owner;
     row.report = scrubReport(row.report || '', '', '');
     return json({ scan: row });
+  }
+
+  // Free scans have no staff key owner: only the main staff key and the viewer key see them.
+  if (!main && (path === '/api/free-list' || path === '/api/free-report' || path === '/api/free-scan')) {
+    return json({ error: 'Free scans show only for the main staff key' }, 403);
   }
 
   if (path === '/api/free-list' && request.method === 'GET') {
@@ -355,6 +404,29 @@ async function handle(request, env) {
   // Making and deleting scans is for the full staff key only.
   if (!full) return json({ error: 'This key can only view results' }, 403);
 
+  // Extra staff keys: only the main staff key can list, make and remove them.
+  if (path === '/api/staff-keys' && (request.method === 'GET' || request.method === 'POST' || request.method === 'DELETE')) {
+    if (!main) return json({ error: 'Only the main staff key can manage staff keys' }, 403);
+    if (request.method === 'GET') {
+      const all = await env.DB.prepare('SELECT id, note, created_at FROM staff_keys ORDER BY created_at DESC').all();
+      return json({ keys: all.results || [] });
+    }
+    if (request.method === 'POST') {
+      let body = {};
+      try { body = await request.json(); } catch { }
+      const note = String(body.note || '').trim().slice(0, 60);
+      const key = randomHex(12);
+      const id = randomHex(6);
+      await env.DB.prepare('INSERT INTO staff_keys (id, key_hash, note, created_at) VALUES (?, ?, ?, ?)').bind(id, await sha256Hex(key), note, new Date().toISOString()).run();
+      return json({ id: id, key: key, note: note });
+    }
+    const id = String(url.searchParams.get('id') || '').trim();
+    if (!/^[a-f0-9]{6,32}$/.test(id)) return json({ error: 'Bad key id' }, 400);
+    await env.DB.prepare('DELETE FROM scans WHERE owner = ?').bind(id).run();
+    await env.DB.prepare('DELETE FROM staff_keys WHERE id = ?').bind(id).run();
+    return json({ ok: true });
+  }
+
   if (path === '/api/pins' && request.method === 'POST') {
     let body = {};
     try { body = await request.json(); } catch { }
@@ -363,7 +435,7 @@ async function handle(request, env) {
     for (let i = 0; i < 5; i++) {
       pin = makePin();
       try {
-        await env.DB.prepare('INSERT INTO scans (pin, note, created_at) VALUES (?, ?, ?)').bind(pin, note, new Date().toISOString()).run();
+        await env.DB.prepare('INSERT INTO scans (pin, note, created_at, owner) VALUES (?, ?, ?, ?)').bind(pin, note, new Date().toISOString(), owner).run();
         return json({ pin: pin, note: note });
       } catch (e) { pin = ''; }
     }
@@ -373,7 +445,7 @@ async function handle(request, env) {
   if (path === '/api/pins' && request.method === 'DELETE') {
     const pin = cleanPin(url.searchParams.get('pin'));
     if (!pinFormatOk(pin)) return json({ error: 'Bad PIN' }, 400);
-    await env.DB.prepare('DELETE FROM scans WHERE pin = ?').bind(pin).run();
+    await env.DB.prepare("DELETE FROM scans WHERE pin = ? AND COALESCE(owner, 'main') = ?").bind(pin, owner).run();
     return json({ ok: true });
   }
 
@@ -471,10 +543,22 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
     <p id="listMsg"></p>
     <div id="list"></div>
   </section>
-  <section class="card">
+  <section id="freeCard" class="card">
     <div class="row space"><h2>Free scans <span style="font-size:13px;color:#8b97a8;font-weight:500">(1 per PC, player login)</span></h2></div>
     <p id="freeMsg"></p>
     <div id="freeList"></div>
+  </section>
+  <section id="keysCard" class="card hidden">
+    <div class="row space"><h2>Staff keys <span style="font-size:13px;color:#8b97a8;font-weight:500">(each key sees only its own results)</span></h2></div>
+    <p>Make an extra staff key for another staff member. Results made with that key show only when that key is logged in. The main staff key and the viewer key do not see them.</p>
+    <div class="row"><input id="keyNote" maxlength="60" placeholder="Name (optional)"><button id="keyBtn">Create staff key</button></div>
+    <p id="keyErr" class="err"></p>
+    <div id="keyBox" class="hidden">
+      <div class="pinline"><small>KEY</small><span id="newKey" style="font-size:20px;letter-spacing:1px"></span></div>
+      <p>Copy this key now. It is shown one time only and cannot be read again.</p>
+      <div class="row"><button id="keyCopyBtn" class="small">Copy key</button><span id="keyCopyMsg" class="ok"></span></div>
+    </div>
+    <div id="keyList"></div>
   </section>
   <section id="reportCard" class="card hidden">
     <div class="row space"><h2 id="reportTitle">Report</h2><button id="closeReport" class="ghost small">Close</button></div>
@@ -487,6 +571,7 @@ const DASHBOARD_HTML = String.raw`<!doctype html>
 var SCAN_URL = '__SCAN_URL__';
 var key = sessionStorage.getItem('sagess_key') || '';
 var role = 'full';
+var isMain = true;
 function $(id) { return document.getElementById(id); }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]; }); }
 function fmtTime(iso) { if (!iso) return '-'; var d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString(); }
@@ -509,9 +594,33 @@ function showLogin(msg) {
 function showApp() {
   $('loginCard').classList.add('hidden');
   $('app').classList.remove('hidden');
-  if (role === 'full') { $('pinCard').classList.remove('hidden'); $('who').textContent = 'Staff'; }
+  $('keysCard').classList.add('hidden');
+  if (role === 'full') { $('pinCard').classList.remove('hidden'); $('who').textContent = isMain ? 'Staff' : 'Staff (own results)'; }
   else { $('pinCard').classList.add('hidden'); $('who').textContent = 'Viewer (read only)'; }
+  if (role === 'full' && isMain) { $('keysCard').classList.remove('hidden'); loadKeys(); }
+  if (isMain) { $('freeCard').classList.remove('hidden'); }
+  else { $('freeCard').classList.add('hidden'); $('freeMsg').textContent = ''; $('freeList').innerHTML = ''; }
   loadList();
+}
+function loadKeys() {
+  api('/api/staff-keys').then(function (d) {
+    var keys = d.keys || [];
+    var h = '';
+    if (keys.length) {
+      h += '<table><thead><tr><th>Id</th><th>Name</th><th>Made</th><th></th></tr></thead><tbody>';
+      keys.forEach(function (k) {
+        h += '<tr><td class="mono">' + esc(k.id) + '</td><td>' + esc(k.note || '-') + '</td><td>' + esc(fmtTime(k.created_at)) + '</td><td><button class="ghost small" data-kid="' + esc(k.id) + '">Revoke</button></td></tr>';
+      });
+      h += '</tbody></table>';
+    }
+    $('keyList').innerHTML = h;
+    Array.prototype.forEach.call($('keyList').querySelectorAll('button[data-kid]'), function (b) {
+      b.onclick = function () {
+        if (!confirm('Revoke this staff key? Its scans are deleted too.')) return;
+        api('/api/staff-keys?id=' + encodeURIComponent(b.getAttribute('data-kid')), { method: 'DELETE' }).then(function () { loadKeys(); }, function (e) { $('keyErr').textContent = e.message; });
+      };
+    });
+  }).catch(function (e) { $('keyErr').textContent = e.message; });
 }
 function badge(s) {
   if (!s.uploaded_at) return '<span class="badge b-wait">Waiting for player</span>';
@@ -566,7 +675,7 @@ function openFreeReport(mid) {
   }).catch(function (e) { $('reportText').textContent = e.message; });
 }
 function loadList() {
-  loadFree();
+  if (isMain) loadFree();
   $('listMsg').textContent = 'Loading...';
   api('/api/pins').then(function (d) {
     var scans = d.scans || [];
@@ -616,8 +725,24 @@ $('loginBtn').onclick = function () {
   key = $('staffKey').value.trim();
   if (!key) { $('loginErr').textContent = 'Type the staff key.'; return; }
   sessionStorage.setItem('sagess_key', key);
-  api('/api/me').then(function (d) { role = d.role || 'view'; $('loginErr').textContent = ''; showApp(); }, function (e) { showLogin(e.status === 401 ? 'Wrong staff key.' : e.message); });
+  api('/api/me').then(function (d) { role = d.role || 'view'; isMain = d.main !== false; $('loginErr').textContent = ''; showApp(); }, function (e) { showLogin(e.status === 401 ? 'Wrong staff key.' : e.message); });
 };
+$('keyBtn').onclick = function () {
+  $('keyErr').textContent = '';
+  $('keyBtn').disabled = true;
+  api('/api/staff-keys', { method: 'POST', body: JSON.stringify({ note: $('keyNote').value }) }).then(function (d) {
+    $('keyBtn').disabled = false;
+    $('newKey').textContent = d.key;
+    $('keyCopyMsg').textContent = '';
+    $('keyBox').classList.remove('hidden');
+    $('keyNote').value = '';
+    loadKeys();
+  }).catch(function (e) {
+    $('keyBtn').disabled = false;
+    $('keyErr').textContent = e.message;
+  });
+};
+$('keyCopyBtn').onclick = function () { copyText($('newKey').textContent, $('keyCopyMsg'), 'Copied'); };
 $('staffKey').onkeydown = function (ev) { if (ev.key === 'Enter') $('loginBtn').click(); };
 $('logoutBtn').onclick = function () { sessionStorage.removeItem('sagess_key'); key = ''; showLogin(''); };
 $('refreshBtn').onclick = function () { loadList(); };
@@ -640,7 +765,7 @@ $('pinBtn').onclick = function () {
   });
 };
 $('copyBtn').onclick = function () { copyText($('cmdLine').textContent, $('copyMsg'), 'Copied'); };
-if (key) { api('/api/me').then(function (d) { role = d.role || 'view'; showApp(); }, function () { key = ''; sessionStorage.removeItem('sagess_key'); showLogin(''); }); }
+if (key) { api('/api/me').then(function (d) { role = d.role || 'view'; isMain = d.main !== false; showApp(); }, function () { key = ''; sessionStorage.removeItem('sagess_key'); showLogin(''); }); }
 else { showLogin(''); }
 </script>
 </body>
