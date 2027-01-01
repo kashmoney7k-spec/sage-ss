@@ -48,7 +48,7 @@ It is read-only. It does not change or delete anything. With `-Pin` it also send
 - `versions`: cheat client versions, non-standard `mainClass`, version jars compared with the official Mojang client hash (real vanilla jars are skipped)
 - Mods: SHA-1 lookup on Modrinth and Megabase, SHA-512 forgery check, deep scan of every jar (also hash-verified mods):
   - flagged words inside the jar files: class names, file names and text are searched for cheat-module words like anchor, crystal, macro, aura, aimbot, aim assist, trigger bot, air place, auto mace, shield breaker, autoclicker, scaffold, xray, esp and more (vanilla names like `respawn_anchor` / `end_crystal` are ignored). A class named `AnchorManager` or a string `Crystal Aura` is enough to flag the jar, even when the mod name and file name look clean
-  - cheat client names (including Prestige / Prestige Launcher, NeuroClient, Rise Client) and 170+ cheat module names (case and fullwidth Unicode proof, e.g. `ＡｕｔｏＴｏｔｅｍ`)
+  - cheat client names (including Prestige / Prestige Launcher, NeuroClient, Rise Client) and 150+ cheat module names (case and fullwidth Unicode proof, e.g. `ＡｕｔｏＴｏｔｅｍ`)
   - injection signs: `Runtime.exec`, `ProcessBuilder`, HTTP download, HTTP POST exfil, Discord webhooks, JVM attach API, Base64 + `defineClass`, native libs, Windows command strings
   - obfuscation stats: numeric / unicode / fullwidth / kana / single-letter / gibberish names, `a/b/c` packages, known cheat obfuscators
   - fake mod identity, nested jars, download source (Zone.Identifier)
