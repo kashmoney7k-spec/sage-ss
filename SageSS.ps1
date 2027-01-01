@@ -16,7 +16,7 @@ param(
     [string]$Token = ''
 )
 
-$script:Version = '1.22.0'
+$script:Version = '1.23.0'
 $script:SelfUrl = 'https://sage.sagess.workers.dev/SageSS.ps1'
 # Staff dashboard server for -Pin mode.
 $script:PinServer = 'https://sage.sagess.workers.dev'
@@ -30,6 +30,101 @@ $ProgressPreference = 'SilentlyContinue'
 
 try { Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue } catch { }
 try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue } catch { }
+
+# Native helpers: decompress Prefetch (MAM / XPRESS Huffman) and read the NTFS USN journal.
+if (-not ('SagePrefetch' -as [type])) {
+    $script:SageDeepCs = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Collections.Generic;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class SagePrefetch {
+    [DllImport("ntdll.dll")] static extern uint RtlGetCompressionWorkSpaceSize(ushort fmt, out uint c, out uint f);
+    [DllImport("ntdll.dll")] static extern uint RtlDecompressBufferEx(ushort fmt, byte[] outBuf, uint outSize, byte[] inBuf, uint inSize, out uint finalSize, byte[] workspace);
+    public static byte[] ReadPf(string path) {
+        byte[] b = File.ReadAllBytes(path);
+        if (b.Length < 8) return null;
+        if (!(b[0] == 0x4D && b[1] == 0x41 && b[2] == 0x4D)) return b;
+        int algo = b[3] & 0x0F;
+        uint outSize = BitConverter.ToUInt32(b, 4);
+        int off = 8;
+        if ((b[3] & 0x80) != 0) off += 4;
+        if (outSize == 0 || outSize > 67108864 || b.Length <= off) return null;
+        byte[] input = new byte[b.Length - off];
+        Array.Copy(b, off, input, 0, input.Length);
+        byte[] output = new byte[outSize];
+        uint cws, fws;
+        ushort fmt = (ushort)(algo | 0x0100);
+        if (RtlGetCompressionWorkSpaceSize(fmt, out cws, out fws) != 0) return null;
+        byte[] ws = new byte[cws > 0 ? cws : 65536];
+        uint final;
+        uint st = RtlDecompressBufferEx((ushort)algo, output, outSize, input, (uint)input.Length, out final, ws);
+        if (st != 0) return null;
+        if (final < outSize) { byte[] t = new byte[final]; Array.Copy(output, t, (int)final); output = t; }
+        return output;
+    }
+}
+
+public static class SageUsn {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inBuf, int inSize, byte[] outBuf, int outSize, out int returned, IntPtr ov);
+    public static string[] ReadDeleted(string volume, long sinceFileTime, out int scanned, out string error) {
+        scanned = 0; error = "";
+        List<string> res = new List<string>();
+        SafeFileHandle h = CreateFileW(@"\\.\" + volume.TrimEnd('\\'), 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h.IsInvalid) { error = "open failed " + Marshal.GetLastWin32Error(); return res.ToArray(); }
+        try {
+            byte[] q = new byte[64]; int ret;
+            if (!DeviceIoControl(h, 0x000900f4, null, 0, q, q.Length, out ret, IntPtr.Zero)) { error = "query failed " + Marshal.GetLastWin32Error(); return res.ToArray(); }
+            long journalId = BitConverter.ToInt64(q, 0);
+            long firstUsn = BitConverter.ToInt64(q, 8);
+            long nextUsn = BitConverter.ToInt64(q, 16);
+            long start = firstUsn;
+            byte[] outBuf = new byte[1048576];
+            int guard = 0;
+            while (start < nextUsn && guard < 300) {
+                guard++;
+                byte[] inBuf = new byte[44];
+                BitConverter.GetBytes(start).CopyTo(inBuf, 0);
+                BitConverter.GetBytes((uint)4294967295).CopyTo(inBuf, 8);
+                BitConverter.GetBytes((long)journalId).CopyTo(inBuf, 32);
+                BitConverter.GetBytes((ushort)2).CopyTo(inBuf, 40);
+                BitConverter.GetBytes((ushort)4).CopyTo(inBuf, 42);
+                if (!DeviceIoControl(h, 0x000900bb, inBuf, inBuf.Length, outBuf, outBuf.Length, out ret, IntPtr.Zero)) { error = "read failed " + Marshal.GetLastWin32Error(); break; }
+                if (ret <= 8) break;
+                int pos = 8;
+                while (pos + 60 <= ret) {
+                    int len = BitConverter.ToInt32(outBuf, pos);
+                    if (len <= 0 || pos + len > ret) break;
+                    long ts = BitConverter.ToInt64(outBuf, pos + 32);
+                    uint reason = BitConverter.ToUInt32(outBuf, pos + 40);
+                    int nameLen = BitConverter.ToUInt16(outBuf, pos + 56);
+                    int nameOff = BitConverter.ToUInt16(outBuf, pos + 58);
+                    scanned++;
+                    if ((reason & 0x200) != 0 && ts >= sinceFileTime && nameLen > 0 && pos + nameOff + nameLen <= ret) {
+                        string nm = Encoding.Unicode.GetString(outBuf, pos + nameOff, nameLen);
+                        res.Add(ts.ToString() + "|" + nm);
+                    }
+                    pos += len;
+                }
+                long next = BitConverter.ToInt64(outBuf, 0);
+                if (next <= start) break;
+                start = next;
+            }
+            if (res.Count > 6000) res.RemoveRange(0, res.Count - 6000);
+            res.Reverse();
+        } finally { h.Close(); }
+        return res.ToArray();
+    }
+}
+'@
+    try { Add-Type -TypeDefinition $script:SageDeepCs -Language CSharp -ErrorAction Stop } catch { }
+}
 
 # ---------------------------------------------------------------- output ---
 $script:Report = [System.Collections.Generic.List[string]]::new()
@@ -1036,6 +1131,227 @@ function Invoke-PrefetchCheck {
     foreach ($n in @($exeHits | Select-Object -Unique | Select-Object -First 10)) {
         Out-Finding Warn 'Prefetch' ("Prefetch shows this program ran: {0}" -f $n) 'A program with a cheat or macro name ran on this PC.'
     }
+}
+
+function ConvertFrom-PrefetchFile {
+    param([string]$Path)
+    try {
+        $raw = [SagePrefetch]::ReadPf($Path)
+        if (-not $raw -or $raw.Length -lt 200) { return $null }
+        if ([Text.Encoding]::ASCII.GetString($raw, 4, 4) -ne 'SCCA') { return $null }
+        $ver = [int][BitConverter]::ToUInt32($raw, 0)
+        $exe = ([Text.Encoding]::Unicode.GetString($raw, 16, 60) -split "`0")[0].Trim()
+        $fi = 84
+        if ($raw.Length -lt ($fi + 40)) { return $null }
+        $mo = [BitConverter]::ToUInt32($raw, $fi)
+        $mt = [BitConverter]::ToUInt32($raw, $fi + 4)
+        $fo = [BitConverter]::ToUInt32($raw, $fi + 16)
+        $fs = [BitConverter]::ToUInt32($raw, $fi + 20)
+        $runOff = $fi + 44; $runSlots = 8; $rcOff = $fi + 124
+        if ($ver -eq 17) { $runOff = $fi + 36; $runSlots = 1; $rcOff = $fi + 60 }
+        elseif ($ver -eq 23) { $runSlots = 1; $rcOff = $fi + 68 }
+        elseif ($ver -eq 26) { }
+        elseif ($ver -eq 30 -or $ver -eq 31) { if ($mo -eq 296) { $rcOff = $fi + 116 } }
+        else { return $null }
+        $times = New-Object System.Collections.Generic.List[datetime]
+        for ($i = 0; $i -lt $runSlots; $i++) {
+            $o = $runOff + ($i * 8)
+            if ($o + 8 -gt $raw.Length) { break }
+            $ft = [BitConverter]::ToInt64($raw, $o)
+            if ($ft -le 0) { continue }
+            try {
+                $dt = [DateTime]::FromFileTimeUtc($ft).ToLocalTime()
+                if ($dt.Year -ge 2000 -and $dt.Year -le 2100) { $times.Add($dt) }
+            } catch { }
+        }
+        $runs = 0
+        if ($rcOff + 4 -le $raw.Length) { $runs = [BitConverter]::ToInt32($raw, $rcOff) }
+        $names = @()
+        if ($fo -gt 0 -and $fs -gt 0 -and ($fo + $fs) -le $raw.Length) {
+            $txt = [Text.Encoding]::Unicode.GetString($raw, [int]$fo, [int]$fs)
+            $names = @($txt -split "`0" | Where-Object { $_.Length -ge 4 })
+        }
+        $last = $null
+        if ($times.Count -gt 0) { $last = ($times | Sort-Object -Descending)[0] }
+        return [PSCustomObject]@{ Version = $ver; Exe = $exe; Runs = $runs; Last = $last; Times = @($times); Files = $names; Metrics = $mt }
+    } catch { return $null }
+}
+
+function Invoke-PrefetchContentCheck {
+    Out-Section 'Prefetch content (last run, files loaded)'
+    if (-not $script:IsAdmin) { Out-Line '  [ i] Prefetch content check needs admin rights' -Color 'DarkGray'; return }
+    $pf = Join-Path $env:SystemRoot 'Prefetch'
+    if (-not (Test-Path -LiteralPath $pf)) { return }
+    $files = @(Get-ChildItem -LiteralPath $pf -Filter *.pf -Force -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { return }
+    $ok = 0; $fail = 0; $hitCount = 0; $hostCount = 0
+    $hostRx = '^(rundll32|regsvr32|mshta|wscript|cscript|powershell|pwsh|cmd|curl|certutil|bitsadmin|msbuild|installutil|regasm|regsvcs|forfiles|wmic)$'
+    $userRx = '(?i)(\\users\\|\\appdata\\|\\temp\\|\\downloads\\|\\desktop\\|\\documents\\|\\programdata\\)'
+    $suspRx = '(?i)\.(exe|dll|jar|ps1|vbs|vbe|js|jse|bat|cmd|scr|com|lnk)$'
+    $recent = (Get-Date).AddDays(-14)
+    $hostSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($f in $files) {
+        $inf = ConvertFrom-PrefetchFile -Path $f.FullName
+        if (-not $inf) { $fail++; continue }
+        $ok++
+        $exeName = [IO.Path]::GetFileNameWithoutExtension($inf.Exe)
+        $fileHits = [System.Collections.Generic.List[string]]::new()
+        foreach ($nm in @($inf.Files)) {
+            if (Test-NameHits $nm) { $fileHits.Add($nm) }
+        }
+        if ($fileHits.Count -gt 0) {
+            $hitCount++
+            $uniq = @($fileHits | Select-Object -Unique | Select-Object -First 6)
+            $when = ''
+            if ($inf.Last) { $when = $inf.Last.ToString('yyyy-MM-dd HH:mm:ss') }
+            $det = "Program: " + $inf.Exe
+            if ($when) { $det += "`nLast run: " + $when }
+            $det += "`nRun count: " + $inf.Runs
+            $det += "`nCheat-named files it loaded:" + "`n" + ($uniq -join "`n")
+            Out-Finding Warn 'Prefetch' ("Prefetch shows {0} loaded a cheat-named file" -f $inf.Exe) $det
+        }
+        if ($exeName -match $hostRx -and $inf.Last -and $inf.Last -gt $recent) {
+            $susFiles = [System.Collections.Generic.List[string]]::new()
+            foreach ($nm in @($inf.Files)) {
+                if (($nm -match $userRx) -and ($nm -match $suspRx)) {
+                    if ($nm -notmatch '(?i)\\windows\\') { $susFiles.Add($nm) }
+                }
+            }
+            if ($susFiles.Count -gt 0) {
+                $key = $inf.Exe + '|' + $susFiles[0]
+                if ($hostSeen.Add($key)) {
+                    $hostCount++
+                    if ($hostCount -le 8) {
+                        $det2 = "Last run: " + $inf.Last.ToString('yyyy-MM-dd HH:mm:ss') + "`n" + ((@($susFiles | Select-Object -Unique | Select-Object -First 4)) -join "`n")
+                        Out-Finding Warn 'PFTrace' ("Host program ran a file from a user folder: {0}" -f $inf.Exe) $det2
+                    }
+                }
+            }
+        }
+    }
+    Out-Line ("  [ i] Prefetch content: {0} file(s) read, {1} skipped, {2} with cheat-named files" -f $ok, $fail, $hitCount) -Color 'DarkGray'
+    if ($hitCount -eq 0) { Out-Line '  [ok] No prefetch trace shows a cheat-named file' -Color 'Green' }
+}
+
+function Invoke-UsnJournalCheck {
+    Out-Section 'USN journal (file changes and deletions)'
+    if (-not $script:IsAdmin) {
+        Out-Finding Info 'USN journal' 'USN journal check needs admin rights' 'Run the tool as admin (it asks itself) to read deleted file names.'
+        return
+    }
+    $vol = ($env:SystemDrive).TrimEnd(':')
+    $since = (Get-Date).AddDays(-14)
+    $sinceFt = $since.ToFileTimeUtc()
+    $scanned = 0; $err = ''
+    try { $res = @([SageUsn]::ReadDeleted($vol, $sinceFt, [ref]$scanned, [ref]$err)) }
+    catch { $res = @(); $err = $_.Exception.Message }
+    if ($err) { Out-Line ("  [ i] USN journal could not be read ({0})" -f (Truncate-Text $err 70)) -Color 'DarkGray'; return }
+    Out-Line ("  USN records read: {0}   Deleted files in last 14 days: {1}" -f $scanned, $res.Count) -Color 'White'
+    if ($scanned -eq 0) { Out-Line '  [ i] USN journal has no records (disabled or just reset)' -Color 'DarkGray'; return }
+    $cheat = 0; $mcShown = 0; $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($ln in $res) {
+        $parts = ([string]$ln).Split('|', 2)
+        if ($parts.Count -lt 2) { continue }
+        $ticks = 0; try { $ticks = [long]$parts[0] } catch { }
+        $nm = $parts[1]
+        $when = ''
+        try { if ($ticks -gt 0) { $when = [DateTime]::FromFileTimeUtc($ticks).ToLocalTime().ToString('yyyy-MM-dd HH:mm') } } catch { }
+        if (Test-NameHits $nm) {
+            $cheat++
+            if ($cheat -le 8 -and $seen.Add($nm.ToLowerInvariant())) {
+                Out-Finding Bad 'USN journal' ("Deleted cheat-named file: {0}" -f (Truncate-Text ([IO.Path]::GetFileName($nm)) 70)) ("Deleted: " + $when + "`n" + $nm)
+            }
+        } elseif ($nm -match '(?i)(\.jar$|\.mrpack$|\.minecraft|\\mods\\|\.class$)' ) {
+            if ($mcShown -lt 8 -and $seen.Add($nm.ToLowerInvariant())) {
+                $mcShown++
+                Out-Line ("  [ i] Recently deleted: {0}  ({1})" -f (Truncate-Text $nm 110), $when) -Color 'DarkGray'
+            }
+        }
+    }
+    if ($cheat -eq 0) { Out-Line '  [ok] No deleted cheat-named file in the USN journal' -Color 'Green' }
+    elseif ($cheat -gt 8) { Out-Line ("  [ i] {0} more deleted cheat-named files in the USN journal" -f ($cheat - 8)) -Color 'DarkGray' }
+}
+
+function Invoke-InjectionCheck {
+    Out-Section 'Java injection flags (JNI / JVMTI)'
+    $vars = @('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'JAVA_OPTS', 'JVM_OPTS')
+    $found = 0; $flagRx = '(?i)(-(javaagent|agentpath|agentlib|Xbootclasspath|noverify|Xverify:none|Djdk\.attach\.allowAttachSelf))'
+    foreach ($v in $vars) {
+        foreach ($scope in @('Process', 'User', 'Machine')) {
+            $val = ''
+            try { $val = [Environment]::GetEnvironmentVariable($v, $scope) } catch { }
+            if (-not $val) { continue }
+            $found++
+            if ($val -match $flagRx) {
+                Out-Finding Bad 'Injection' ("Java agent set in environment variable {0}" -f $v) ("Scope: $scope`nValue: " + (Truncate-Text $val 160))
+                Out-Line '  Java agents load code into the game before it starts.' -Color 'DarkGray'
+            } else {
+                Out-Line ("  [ i] {0} is set ({1}): {2}" -f $v, $scope, (Truncate-Text $val 90)) -Color 'DarkGray'
+            }
+        }
+    }
+    if ($found -eq 0) { Out-Line '  [ok] No Java agent environment variables are set' -Color 'Green' }
+}
+
+function Invoke-FilelessCheck {
+    Out-Section 'Fileless and script commands (PowerShell logs)'
+    $ev = @()
+    try { $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-PowerShell/Operational'; Id = 4104 } -MaxEvents 1200 -ErrorAction Stop) } catch { $ev = @() }
+    if ($ev.Count -eq 0) { Out-Line '  [ i] PowerShell script block log is empty or off' -Color 'DarkGray'; return }
+    $rx = '(?i)(downloadstring|downloadfile|invoke-webrequest|invoke-restmethod|start-bitstransfer|certutil[^\r\n]{0,40}urlcache|bitsadmin|frombase64string|invoke-expression|\biex\b|encodedcommand|\s-enc\s|reflection\.assembly|defineclass|javaagent|agentpath|set-mppreference|add-mppreference|exclusionpath|disable-realtimemonitoring|vssadmin[^\r\n]{0,20}delete|wevtutil[^\r\n]{0,20}cl|clear-eventlog|remove-item[^\r\n]{0,60}prefetch)'
+    $hits = 0; $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in $ev) {
+        $msg = ''
+        try { $msg = [string]$e.Message } catch { }
+        if (-not $msg) { continue }
+        # Skip this scanner's own script blocks (it contains the patterns it searches for).
+        if ($msg -match '(?i)sagess|out-finding|out-line|out-section|invoke-filelesscheck|test-namehits|protect-reporttext|add-reportline|script:findings') { continue }
+        try {
+            if ($e.Properties.Count -ge 5 -and ([string]$e.Properties[4].Value) -match '(?i)sagess') { continue }
+        } catch { }
+        $isHit = ($msg -match $rx) -or (Test-NameHits $msg)
+        if (-not $isHit) { continue }
+        $snippet = ($msg -replace '\s+', ' ').Trim()
+        if (-not $seen.Add($snippet.Substring(0, [Math]::Min(80, $snippet.Length)))) { continue }
+        $hits++
+        if ($hits -le 6) {
+            $when = ''
+            try { $when = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss') } catch { }
+            Out-Finding Warn 'Fileless' ("Suspicious PowerShell command at {0}" -f $when) (Truncate-Text $snippet 220)
+        }
+    }
+    if ($hits -eq 0) { Out-Line ("  [ok] {0} PowerShell script block(s) checked, none match a cheat or hide command" -f $ev.Count) -Color 'Green' }
+}
+
+function Invoke-HardlinkCheck {
+    param($Layout)
+    Out-Section 'Hardlinks in Minecraft folders'
+    if (-not $Layout -or @($Layout.ModsFolders).Count -eq 0) { Out-Line '  [ i] No mods folders found' -Color 'DarkGray'; return }
+    $fsutil = Join-Path $env:SystemRoot 'System32\fsutil.exe'
+    if (-not (Test-Path -LiteralPath $fsutil)) { Out-Line '  [ i] fsutil not found - hardlink check skipped' -Color 'DarkGray'; return }
+    $targets = [System.Collections.Generic.List[object]]::new()
+    foreach ($mf in @($Layout.ModsFolders)) {
+        if (-not $mf -or -not (Test-Path -LiteralPath $mf)) { continue }
+        foreach ($x in @(Get-ChildItem -LiteralPath $mf -File -Force -ErrorAction SilentlyContinue)) {
+            if ($x.Extension -match '(?i)^\.(jar|zip|exe|dll|class)$') { $targets.Add($x) }
+        }
+    }
+    if ($targets.Count -eq 0) { Out-Line '  [ i] No mod files to check for hardlinks' -Color 'DarkGray'; return }
+    $checked = 0; $hits = 0
+    foreach ($t in @($targets | Select-Object -First 500)) {
+        $out = @()
+        try { $out = @(& $fsutil hardlink list $t.FullName 2>$null) } catch { $out = @() }
+        $checked++
+        $paths = @($out | Where-Object { $_ -and ($_ -match '^[A-Za-z]:\\') })
+        $others = @($paths | Where-Object { $_ -ne $t.FullName })
+        if ($others.Count -gt 0) {
+            $hits++
+            if ($hits -le 6) {
+                Out-Finding Warn 'Hardlink' ("Mod file is hardlinked to another path: {0}" -f $t.Name) (Join-Cap $others 5)
+            }
+        }
+    }
+    if ($hits -eq 0) { Out-Line ("  [ok] Hardlinks: {0} file(s) checked, none linked to another path" -f $checked) -Color 'Green' }
 }
 
 function Invoke-RecycleBinCheck {
@@ -2269,10 +2585,20 @@ function Invoke-ProcessChecks {
             $gp = Get-Process -Id $j.Pid -ErrorAction Stop
             $mods = @($gp.Modules)
             $modHits = @()
+            $usrMods = @()
+            $javaRoot = ''
+            if ($j.Executable) { try { $javaRoot = Split-Path -Parent (Split-Path -Parent $j.Executable) } catch { $javaRoot = '' } }
             foreach ($m in $mods) {
                 $mp = ''
                 try { $mp = [string]$m.FileName } catch { }
                 if ($mp -and (Test-NameHits ([IO.Path]::GetFileName($mp)) -or Test-NameHits $mp)) { $modHits += $mp }
+                elseif ($mp -and ($mp -match '(?i)\\(appdata|temp|downloads|desktop|documents|programdata)\\')) {
+                    $skipMod = $false
+                    if ($javaRoot -and $mp.StartsWith($javaRoot, [StringComparison]::OrdinalIgnoreCase)) { $skipMod = $true }
+                    elseif ($mp -match '(?i)\\temp\\') { $skipMod = $true }
+                    elseif ($mp -match '(?i)\\programdata\\microsoft\\') { $skipMod = $true }
+                    if (-not $skipMod) { $usrMods += $mp }
+                }
             }
             if ($modHits.Count -gt 0) {
                 foreach ($mh in @($modHits | Select-Object -Unique)) {
@@ -2293,6 +2619,20 @@ function Invoke-ProcessChecks {
                 Out-Finding Bad 'Java' ("Cheat DLL loaded into the game process: {0}" -f $modHits.Count) ($dllLines -join "`n")
             } else {
                 Out-Line ("    [ok] Loaded DLL modules: {0}, none with cheat names" -f $mods.Count) -Color 'DarkGray'
+            }
+            if ($usrMods.Count -gt 0) {
+                $ulLines = @()
+                foreach ($um in @($usrMods | Select-Object -Unique | Select-Object -First 5)) {
+                    $ul = 'File: ' + $um
+                    if (Test-Path -LiteralPath $um -PathType Leaf) {
+                        try {
+                            $ufi = Get-Item -LiteralPath $um -ErrorAction Stop
+                            $ul += "  ($($ufi.Length) bytes, written $($ufi.LastWriteTime.ToString('yyyy-MM-dd HH:mm')), SHA256 " + (Get-FileHash -LiteralPath $um -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() + ')'
+                        } catch { }
+                    } else { $ul += '  (file not found on disk)' }
+                    $ulLines += $ul
+                }
+                Out-Finding Warn 'Injection' ("DLL loaded into the game from a user folder: {0}" -f $usrMods.Count) ($ulLines -join "`n")
             }
         } catch { Out-Line '    [ i] Could not list loaded modules of the game process' -Color 'DarkGray' }
 
@@ -4023,7 +4363,9 @@ if (-not $ModsOnly) {
     Invoke-InstalledAppsCheck
     Invoke-StartupChecks
     Invoke-EventChecks
+    Invoke-UsnJournalCheck
     Invoke-PrefetchCheck
+    Invoke-PrefetchContentCheck
     Invoke-RecycleBinCheck
     Invoke-HistoryCheck
     Invoke-UserFolderCheck
@@ -4038,6 +4380,8 @@ if (-not $ModsOnly) {
     Invoke-DialogMruCheck
     Invoke-BookmarkCheck
     Invoke-ProcessChecks -Layout $layout
+    Invoke-InjectionCheck
+    Invoke-FilelessCheck
     Invoke-EnvironmentCheck
     Invoke-ExecutionBackupCheck
     Invoke-UsbHistoryCheck
@@ -4049,6 +4393,7 @@ if (-not $ModsOnly) {
 if (-not $SystemOnly -and $layout) {
     Invoke-MinecraftChecks -Roots $layout.Roots -Layout $layout
     Invoke-AccountCheck -Roots $layout.Roots
+    Invoke-HardlinkCheck -Layout $layout
     Invoke-LauncherArgsCheck -Roots $layout.Roots
     Invoke-CrashRecordCheck -Roots $layout.Roots
     $modOut = Invoke-ModsScan -Layout $layout

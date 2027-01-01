@@ -13,6 +13,8 @@ It is read-only. It does not change or delete anything. With `-Pin` it also send
 - Event log: logs cleared (104 / 1102), USN journal deleted (3079), time changed (4616), boots, devices
 - Windows Defender detections
 - Prefetch: hidden / read-only / duplicate files, cheat-named programs
+- Prefetch content: last run times, run count and every file the program loaded (also Windows 10/11 compressed prefetch); flags cheat-named files it touched and host programs (rundll32, regsvr32, mshta, powershell, ...) that ran a file from a user folder
+- USN journal: recently deleted file names (last 14 days), flags deleted cheat-named files and shows recently deleted jar / mods files
 - Recycle Bin: recovers original file names and delete times from `$I` files
 - PowerShell history: flags delete / clear / download / cheat commands
 - Cheat findings are printed in bold white on a red background, so they stand out in the console
@@ -31,6 +33,9 @@ It is read-only. It does not change or delete anything. With `-Pin` it also send
 - Browser bookmarks (Chrome, Edge, Brave, Vivaldi, Chromium)
 - Crash reports: Windows Error Reporting archive / queue, crash dumps, Minecraft `crash-reports`
 - Running processes and Java: `-javaagent`, `-agentpath`, `-noverify`, `--gameDir`, `--version`
+- Java injection: `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `JAVA_OPTS`, `JVM_OPTS` with agent flags; DLLs loaded into the game from user folders (AppData, Temp, Downloads, ...)
+- Fileless: PowerShell script block log (4104) commands that download, hide, inject or disable Defender
+- Hardlinks: mod files linked to another path (`fsutil hardlink list`)
 - Injected clients in the running game: DLL modules loaded into the Java process, and all class names loaded inside the game (jcmd), so a client that is injected with no mod jar is still found
 
 **Minecraft**
